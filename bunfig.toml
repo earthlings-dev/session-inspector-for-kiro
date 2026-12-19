@@ -1,0 +1,62 @@
+[run]
+bun = true
+
+[serve.static]
+plugins = ["./build/vanilla-extract.ts", "./build/solid.ts"]
+
+[lint.rules]
+# Keep the project's JavaScript and TypeScript checks at error level.
+"no-case-declarations" = "error"
+"no-cond-assign" = "error"
+"no-constant-binary-expression" = ["error", { allowLiteralToggle = false }]
+"no-constant-condition" = "error"
+"no-control-regex" = "error"
+"no-delete-var" = "error"
+"no-empty" = "error"
+"no-empty-character-class" = "error"
+"no-empty-pattern" = ["error", { allowObjectPatternsAsParameters = false }]
+"no-empty-static-block" = "error"
+"no-ex-assign" = "error"
+"no-extra-boolean-cast" = "error"
+"no-global-assign" = "error"
+"no-irregular-whitespace" = ["error", { skipComments = false, skipTemplates = false, skipJSXText = false, skipRegExps = false }]
+"no-loss-of-precision" = ["error", { ignoreDecimals = false }]
+"no-nonoctal-decimal-escape" = "error"
+"no-octal" = "error"
+"no-prototype-builtins" = "error"
+"no-regex-spaces" = "error"
+"no-self-assign" = "error"
+"no-shadow-restricted-names" = "error"
+"no-unassigned-vars" = "error"
+"no-unused-labels" = "error"
+"no-unused-private-class-members" = "error"
+"no-useless-assignment" = "error"
+"no-useless-backreference" = "error"
+"no-useless-catch" = "error"
+"no-useless-escape" = "error"
+"preserve-caught-error" = "error"
+"require-yield" = "error"
+"no-var" = "error"
+"prefer-const" = "error"
+"prefer-rest-params" = "error"
+"prefer-spread" = "error"
+
+"@typescript-eslint/ban-ts-comment" = "error"
+"@typescript-eslint/no-array-constructor" = "error"
+"@typescript-eslint/no-duplicate-enum-values" = "error"
+"@typescript-eslint/no-empty-object-type" = "error"
+"@typescript-eslint/no-explicit-any" = "error"
+"@typescript-eslint/no-extra-non-null-assertion" = "error"
+"@typescript-eslint/no-namespace" = ["error", { allowDeclarations = false }]
+"@typescript-eslint/no-non-null-asserted-optional-chain" = "error"
+"@typescript-eslint/no-require-imports" = "error"
+"@typescript-eslint/no-this-alias" = "error"
+"@typescript-eslint/no-unnecessary-type-constraint" = "error"
+"@typescript-eslint/no-unsafe-declaration-merging" = "error"
+"@typescript-eslint/no-unsafe-function-type" = "error"
+"@typescript-eslint/no-unused-expressions" = ["error", { allowShortCircuit = false, allowTernary = false }]
+"@typescript-eslint/no-unused-vars" = ["error", { ignoreRestSiblings = false, argsIgnorePattern = "^$", varsIgnorePattern = "^$", caughtErrorsIgnorePattern = "^$", destructuredArrayIgnorePattern = "^$" }]
+"@typescript-eslint/no-wrapper-object-types" = "error"
+"@typescript-eslint/prefer-as-const" = "error"
+"@typescript-eslint/prefer-namespace-keyword" = "error"
+"@typescript-eslint/triple-slash-reference" = "error"

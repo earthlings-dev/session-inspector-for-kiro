@@ -100,9 +100,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
       - name: Test installer alias mapping
-        run: python3 scripts/test_publish_download_aliases.py
+        run: cargo test -p scripts
       - name: Publish stable installer filenames
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: python3 scripts/publish_download_aliases.py
+        run: cargo run -p scripts -- publish-download-aliases

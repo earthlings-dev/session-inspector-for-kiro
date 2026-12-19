@@ -1,157 +1,201 @@
 # Kiro Sessions Inspector
 
-[![Desktop builds](https://github.com/kirodotdev-labs/session-inspector-for-kiro/actions/workflows/release.yml/badge.svg)](https://github.com/kirodotdev-labs/session-inspector-for-kiro/actions/workflows/release.yml)
-[![Latest release](https://img.shields.io/github/v/release/kirodotdev-labs/session-inspector-for-kiro?label=latest%20release)](https://github.com/kirodotdev-labs/session-inspector-for-kiro/releases/latest)
-[![License: Apache 2.0](https://img.shields.io/badge/license-Apache%202.0-blue)](LICENSE)
+Find a prompt in your [Kiro](https://kiro.dev/) IDE or CLI history, open the conversation around it, and inspect the tool calls that followed. The desktop app reads your local session files and tracks activity, models, and credits across workspaces. Browsing and search need no server or Kiro CLI installation.
 
-Explore your [Kiro](https://kiro.dev/) IDE and CLI history in one desktop app.
-Review conversations, inspect tool calls, search past sessions, and understand
-your usage across projects—without setting up a server.
+This fork pairs a Solid interface with a Rust backend that shares session metadata across views. You can browse workspaces while the dashboard calculates usage and the search index catches up.
 
-[Download](https://github.com/kirodotdev-labs/session-inspector-for-kiro/releases)
-· [Build from source](#build-from-source)
-· [Contribute](CONTRIBUTING.md)
-· [Report an issue](https://github.com/kirodotdev-labs/session-inspector-for-kiro/issues)
+[Build this fork](#build-from-source) · [Architecture](#architecture) · [Performance](#performance) · [Privacy and local data](#privacy-and-local-data) · [Upstream downloads](#upstream-downloads-and-updates)
 
-![Kiro Sessions Inspector tour: browse three workspaces, inspect CLI v2, IDE and unified sessions, expand a tool call, search history, and configure an analysis.](docs/media/kiro-sessions-inspector-demo.gif)
+> **Build from source to use this fork.** The linked installers and the in-app updater point to [the upstream project](https://github.com/kirodotdev-labs/session-inspector-for-kiro). Installing an upstream update can replace your local build.
 
-## What you can do
+## Inspect a session
 
-- **Browse your history.** Find IDE, CLI, and unified sessions by workspace.
-- **Inspect a conversation.** Expand tool calls to see inputs, outputs, and
-  execution status, and explore subagent sessions when available.
-- **Search across sessions.** Find conversations with full-text search, source
-  filters, and highlighted matches.
-- **Understand your usage.** View activity, credit usage, and model breakdowns
-  across all projects or a single workspace.
-- **Generate an analysis.** Use Kiro CLI to analyze the last day, week, or month
-  and save an HTML report.
-- **Pick up where you left off.** Copy a session ID or a CLI resume command
-  from the session view.
+Launch the app on the machine where you use Kiro. Select a workspace name to see its dashboard, or expand the arrow beside it to browse sessions and workflow runs. A workspace can still have a run even if it has no remaining sessions.
 
-## Get started
+1. In **Search**, enter a phrase you remember, such as `"retry budget"`. Filter by **IDE**, **CLI**, or **Unified** to narrow the highlighted matches.
+2. Open a result to read the transcript. Expand a tool call to see its input, output, and status. Select a linked subagent to open its conversation alongside the parent.
+3. For a workflow step, use the bar above the transcript to move between steps or return to the launching session. Use the session ID menu to copy the ID or a CLI resume command.
 
-### Download the latest release
+If a recent conversation is missing, choose the control for the view you want to update.
 
-[![Download for macOS Apple Silicon](https://img.shields.io/badge/macOS-Apple%20Silicon-222222?logo=apple&logoColor=white)](https://github.com/kirodotdev-labs/session-inspector-for-kiro/releases/latest/download/Kiro-Sessions-Inspector-macOS-Apple-Silicon.dmg)
-[![Download for macOS Intel](https://img.shields.io/badge/macOS-Intel-555555?logo=apple&logoColor=white)](https://github.com/kirodotdev-labs/session-inspector-for-kiro/releases/latest/download/Kiro-Sessions-Inspector-macOS-Intel.dmg)
-[![Download for Windows x64](https://img.shields.io/badge/Windows-x64-0078D4)](https://github.com/kirodotdev-labs/session-inspector-for-kiro/releases/latest/download/Kiro-Sessions-Inspector-Windows-x64.exe)
-[![Download for Linux x64](https://img.shields.io/badge/Linux-x64%20AppImage-FCC624?logo=linux&logoColor=black)](https://github.com/kirodotdev-labs/session-inspector-for-kiro/releases/latest/download/Kiro-Sessions-Inspector-Linux-x64.AppImage)
+| Control | What changes |
+| --- | --- |
+| Sidebar → **Refresh sessions** | Rescans session headers and workflow runs. Search has its own index. |
+| **Search → Reindex** | Updates new and changed sessions, keeps archived matches, and reruns the current query. |
+| **Search → Rebuild** | Clears the search index and repopulates it from files still on disk. **Archived matches are lost.** |
+| **Settings → Show non-unified sessions** | Includes legacy IDE and CLI sessions in the sidebar and dashboards. Search has separate source filters. |
 
-1. Install and launch **Kiro Sessions Inspector** on the machine where you use
-   Kiro. Sessions are discovered automatically.
-2. Choose a workspace or session in the sidebar, or use **Search**.
+<details>
+<summary>Watch the upstream product tour</summary>
 
-**Not seeing older sessions?** Enable **Settings → Show non-unified sessions**
-to include legacy IDE and CLI formats. Refresh the sidebar after creating new
-sessions; use **Reindex** in Search to update search results.
+![The upstream app shows three workspaces, CLI v2, IDE, and unified sessions, an expanded tool call, search results, and analysis settings.](docs/media/kiro-sessions-inspector-demo.gif)
 
-**Installer warnings:** macOS builds are ad-hoc signed, not notarized; Windows
-installers are unsigned. Your operating system may warn or block installation.
-Follow your organization's security policy before proceeding.
+</details>
 
-### Optional: analyze your sessions
+## Architecture
 
-Install and authenticate Kiro CLI, then open **Analyze** and choose a time
-window and tone. If the app cannot find `kiro-cli`, set its full path in
-**Settings → kiro-cli → Binary path**.
+The [upstream app at `42fbb2b`](https://github.com/kirodotdev-labs/session-inspector-for-kiro/tree/42fbb2b6ad2b3680fc6b7e0cda4617e80a6d5b97) uses React, Tailwind CSS, Vite, and pnpm. This fork uses Solid 2, TypeScript, and vanilla-extract, with Bun handling development, type checking, testing, and bundling.
 
-Analysis uses Kiro's model service and may consume credits.
+Tauri 2 connects the [views](src/components/) to [Rust commands](src-tauri/src/backend/commands.rs) through [typed bindings](src/lib/api.ts). Solid keeps settings, updates, and the active analysis in [one application context](src/lib/application.ts), so you can switch views while a report runs.
 
-### Updates
+At launch, the desktop starts an incremental index update in the background. The sidebar lists sessions from disk, while Search reads the latest committed text in SQLite. Opening a result loads the transcript from Kiro's files.
 
-The app checks for updates on launch. To check manually, use
-**Settings → Check for updates**. Select **Install & restart** to apply an
-available update. Updates require network access to GitHub.
+```text
+Kiro files ──▶ Session catalog ─┬─▶ Workspaces and workflow runs ──▶ Sidebar
+                                ├─▶ Usage summaries ───────────────▶ Dashboard
+                                └─▶ Indexer ──▶ SQLite FTS5 ───────▶ Search
+
+Sidebar or search result ──▶ Session files ──▶ Transcript reader ──▶ Session view
+```
+
+### One catalog for concurrent readers
+
+Upstream caches CLI metadata and reads unified traces for usage during discovery. Here, the [catalog](src-tauri/src/backend/sessions/catalog.rs) shares one scan of IDE, legacy CLI, and unified headers across concurrent requests. It indexes sessions by ID and workspace, resolves workflow membership once per scan, and defers usage calculations until a reader needs them. Workflow steps with missing credit totals can still require a trace read.
+
+The catalog expires 30 seconds after a scan finishes. The next request starts a new scan, and manual refresh bypasses the wait. Both paths reuse headers whose file size and modification time match. The [dashboard](src-tauri/src/backend/sessions/dashboard.rs) can also reuse saved IDE execution summaries and usage from fully indexed unified traces after checking the files.
+
+Tauri runs blocking reads off the UI thread. Bulk operations share [up to four workers per process](src-tauri/src/backend/parallel.rs), including nested work. [Local statistics](src-tauri/src/backend/analysis.rs) select sessions by activity first, summarize up to 512 at a time, and combine the results in input order.
+
+### What happens when Kiro appends a message
+
+Upstream tracks a byte offset but reads the whole changed trace into memory. This fork's [indexer](src-tauri/src/backend/search/indexer.rs) checks the file identity and samples the first and last blocks of the previously indexed portion of the file. If the [checkpoint](src-tauri/src/backend/search/checkpoint.rs) matches, it seeks to the saved offset and parses new, complete JSONL records. A partial final line waits for its newline. Truncation, a failed checkpoint match, or a changed IDE session file triggers a fresh read of that session.
+
+Workers extract text in batches of up to 128 sessions. One SQLite writer commits each batch, with a savepoint per session so a failed write rolls back its messages, metadata, and offset together. The desktop shows indexing progress, and searches can read committed batches while indexing continues.
+
+### Opening a long conversation
+
+For CLI and unified sessions, Rust reads events one line at a time. For legacy IDE sessions, it loads the executions the conversation references. The [session view](src/components/SessionView.tsx) receives the full transcript. If you switch sessions while a request is pending, [request tracking](src/lib/useLatestRequest.ts) keeps the old response or error from replacing your new selection.
+
+For transcripts longer than 60 messages, Solid renders groups of 20 near the viewport. As you scroll, it replaces distant groups with placeholders that preserve their measured height. Groups with focus, selected text, or expanded actions stay mounted.
+
+## Performance
+
+The [reference benchmark](docs/PERFORMANCE.md#reference-measurements) compares the original readers with the four-worker implementation, including dependency updates. These are median backend times across 20 release-mode runs with 1,000 generated sessions on Linux `tmpfs`. Each run used a fresh process, and the operating system could cache the files. The timings exclude fixture creation, desktop rendering, and Kiro CLI execution.
+
+| Operation | Original readers | Four workers |
+| --- | ---: | ---: |
+| First sidebar request | 18.94 ms | 5.52 ms |
+| Repeat sidebar request | 1.50 ms | 0.13 ms |
+| First dashboard request | 4.41 ms | 6.29 ms |
+| Repeat dashboard request | 3.23 ms | 1.13 ms |
+| Open a 400-message transcript | 4.26 ms | 1.28 ms |
+| Rebuild the search index | 202.64 ms | 79.66 ms |
+| Search for a newly appended message | 0.63 ms | 0.70 ms |
+| Compute the local weekly overview | 313.09 ms | 4.54 ms |
+
+Deferring usage calculations makes the sidebar available sooner and shifts some work to the first dashboard request, which took longer at this size. Median query time rose slightly and stayed below a millisecond. The largest improvement came from reusing the catalog for every session in the weekly overview.
+
+At **10,000 sessions**, median rebuild time fell from **4.59 s to 0.84 s**, and median peak resident memory for the benchmark process fell from **25.1 MiB to 19.9 MiB**. An unchanged refresh parsed zero traces. After one 49-byte append, the parser consumed just those 49 bytes. Refresh still checks file metadata and reads the checkpoint boundaries on append.
+
+To run the [mixed-history benchmark](src-tauri/src/backend/performance.rs) on Linux or macOS, install the [build prerequisites](#build-from-source) and dependencies first. It creates temporary sessions and a separate SQLite database without opening your history or calling a model.
+
+```bash
+bun run build
+KIRO_BENCH_SESSIONS=1000 cargo test --workspace --release mixed_history -- --nocapture
+```
+
+The test prints microseconds and parsed byte counts for the current build. See [the measurement guide](docs/PERFORMANCE.md) for worker counts, 95th percentiles, and a separate browser exercise.
 
 ## Privacy and local data
 
-- **Browsing, dashboards, and search run locally.** Session files and the SQLite
-  search index stay on your machine.
-- **The search index retains content.** Deleting original session files does
-  not remove their indexed content.
-- **Analysis is opt-in and is not local-only.** It invokes Kiro CLI with
-  summarized usage and tool-outcome data. The analyst can request additional
-  session information, including your original prompts, through local MCP
-  tools; that information becomes part of its model context. Raw tool inputs
-  and outputs are excluded from those analysis tools.
-- **Reports are stored locally.** Review reports, screenshots, and session
-  excerpts for sensitive information before sharing them.
+Browsing, dashboards, search, and the `stats` command run locally. The app stores its SQLite database in `dev.kiro.sessions-inspector/search/index.sqlite` under your system's application data directory. Search indexes prompt and reply text and skips tool calls and results.
+
+**Deleting a session leaves its indexed text searchable.** After an incremental refresh, an archived result still shows snippets, but you can no longer open its transcript. Use **Search → Rebuild** to drop all archived results from the index.
+
+### Optional analysis with Kiro CLI
+
+Install and authenticate Kiro CLI, open **Analyze**, choose a time window and voice, and select **Run analysis**. The windows cover the past 24 hours, 7 days, or 30 days. Set **Settings → kiro-cli → Binary path** if the app cannot find `kiro-cli`.
+
+**Analysis uses Kiro's model service and may consume credits.** Kiro CLI receives usage and tool outcome statistics. Through the app's local [Model Context Protocol (MCP) tools](src-tauri/src/backend/mcp.rs), the analyst can request session details, including your original prompts. That information enters the model context. The tools exclude raw tool inputs and outputs.
+
+The app saves HTML reports and their metadata under `dev.kiro.sessions-inspector/analyses/` in the same application data directory. Review reports, screenshots, and excerpts for sensitive information before sharing them.
 
 ### Supported session formats
 
 | Format | Default location |
 | --- | --- |
-| IDE | Kiro's `User/globalStorage/kiro.kiroagent/` directory |
-| Legacy CLI (v2) | `~/.kiro/sessions/cli/` |
-| Unified IDE + CLI (v3) | `~/.kiro/sessions/` |
+| Legacy IDE | `User/globalStorage/kiro.kiroagent/workspace-sessions/` under Kiro's configuration directory |
+| Legacy CLI (v2) | `.kiro/sessions/cli/` in your home directory |
+| Unified IDE + CLI (v3) | `.kiro/sessions/` in your home directory |
 
-For IDE sessions, the app looks under `~/Library/Application Support/Kiro/` on
-macOS, `%APPDATA%\Kiro\` on Windows, and the system config directory (normally
-`~/.config/Kiro/`) on Linux. The Windows IDE location is not yet verified.
-Kiro's on-disk format changes may require an app update.
+The [path resolver](src-tauri/src/backend/sessions/paths.rs) looks for Kiro's IDE configuration under `Library/Application Support/Kiro/` in your home directory on macOS, `%APPDATA%\Kiro\` on Windows, and `Kiro/` in your user configuration directory on Linux (normally `.config/` in your home directory). The Windows IDE location remains unverified. Changes to Kiro's file formats may require an app update.
 
 ## Build from source
 
 ### Prerequisites
 
-- Node.js **22.12+** and [pnpm](https://pnpm.io/installation) **10**.
-- The stable [Rust toolchain](https://www.rust-lang.org/tools/install).
-- The [Tauri platform prerequisites](https://v2.tauri.app/start/prerequisites/)
-  for your operating system, including Xcode Command Line Tools on macOS,
-  Microsoft C++ Build Tools and WebView2 on Windows, or the required WebKitGTK
-  and system libraries on Linux.
+- [Bun](https://bun.com/docs/installation) **1.4.5+** with native `check` and `lint` commands. Confirm both appear in `bun --help`.
+- The stable [Rust toolchain](https://www.rust-lang.org/tools/install) **1.100+**.
+- The [Tauri platform prerequisites](https://v2.tauri.app/start/prerequisites/) for your operating system, including Xcode Command Line Tools on macOS, Microsoft C++ Build Tools and WebView2 on Windows, or WebKitGTK and the required system libraries on Linux.
+- On Linux, including WSL, install `pkg-config` and the OpenSSL development files (`libssl-dev` on Debian and Ubuntu). The updater uses the Linux certificate store.
 
 ```bash
-git clone https://github.com/kirodotdev-labs/session-inspector-for-kiro.git
+git clone https://github.com/earthlings-dev/session-inspector-for-kiro.git
 cd session-inspector-for-kiro
-pnpm install --frozen-lockfile
-pnpm tauri dev
+bun install
+bun run tauri dev
 ```
 
-`pnpm dev` runs only the frontend; native session access requires `pnpm tauri dev`.
+The desktop window opens on the dashboard and lists discovered workspaces in the sidebar. On Linux with `WSL_DISTRO_NAME` set, the app skips the system tray and quits when you close the main window.
+
+For a local release executable, run `bun run tauri build --no-bundle`. To build native installers, see the [release and updater guide](docs/RELEASING.md) for signing requirements and run `bun run tauri build` on each target operating system. The installers go to `src-tauri/target/release/bundle/`.
+
+### Local statistics from the terminal
+
+The [same executable](src-tauri/src/main.rs) can print a JSON overview without opening the desktop or contacting Kiro's model service. From the repository root, build the frontend first because the Rust crate embeds `dist/`.
+
+```bash
+bun run build
+cargo run -p app -- stats --window week
+```
+
+Use `day`, `week`, or `month` to change the window. The JSON includes session counts, total credits, model usage, and tool outcomes. The separate `analyze` command runs the [optional Kiro CLI analysis](#optional-analysis-with-kiro-cli) and prints the saved report path.
 
 ### Development commands
 
+Run these commands from the repository root. The browser modes use no native session files.
+
 | Command | Purpose |
 | --- | --- |
-| `pnpm tauri dev` | Run the desktop app with live frontend updates |
-| `pnpm lint` | Run ESLint |
-| `pnpm build` | Type-check and build the frontend |
-| `cargo test --manifest-path src-tauri/Cargo.toml` | Run Rust tests |
-| `pnpm tauri build` | Build the desktop app and native bundles |
+| `bun run tauri dev` | Run the desktop app with live frontend updates |
+| `bun run dev` | Serve the frontend alone at `http://localhost:5173/` |
+| `bun frontend.ts fixture` | Open `http://localhost:5174/` and select **Example → Long conversation** to explore 1,000 fictional messages and a subagent |
+| `bun run preview` | Serve the production files from `dist/` at `http://localhost:4173/` after a build |
+| `bun lint` | Lint the project with Bun and the rules in `bunfig.toml` |
+| `bun check` or `bun run typecheck` | Type-check the project with Bun, Solid JSX, and browser types |
+| `bun run build` | Type-check the app, build integration, and tests, then bundle Solid and extracted CSS with Bun |
+| `bun test` | Test frontend request ordering and workflow lookup |
+| `cargo test --workspace` | Run the Rust backend, executable, MCP, and release tool tests after `bun run build` |
+| `cargo test -p scripts` | Run just the offline tests for the Rust release tools |
 
-Installers are written to `src-tauri/target/release/bundle/`. Build on each
-target operating system.
+[`frontend.ts`](frontend.ts) runs the development server, fixture, preview, and production build. The development server and production build use `@earthlings/solid-bun-plugin` to compile components and `@earthlings/vanilla-extract-plugin-bun` to extract CSS from [`.css.ts` files](src/styles/). Only the development server enables Solid component refresh. [`tsconfig.json`](tsconfig.json) sets strict `ESNext` options. The `check` script supplies Solid JSX and browser types to Bun's built-in checker with `--no-script`.
 
-### Project structure
+The [Cargo workspace](Cargo.toml) contains the Rust 2024 [desktop app](src-tauri/) and [release tools](scripts/). Both inherit the workspace lint rules. Use `cargo +nightly fmt --all` for formatting, `cargo check --workspace --all-targets --all-features` for type checking, and `cargo clippy --workspace --all-targets --all-features -- -D warnings` for linting.
 
-```text
-src/                    React + TypeScript interface
-  components/           Dashboards, session viewer, search, analysis, settings
-  lib/                  Native API bindings and shared UI state
-src-tauri/src/
-  sessions/             Session discovery and format parsers
-  search/               SQLite full-text search index
-  analysis/             Kiro CLI analysis and report storage
-  mcp/                  Tools used by the analyst
-```
+With [just](https://just.systems/) and [cargo-nextest](https://nexte.st/) installed, `just test-all` builds the frontend and runs the Rust tests and doctests. The [optional recipes](justfile) for coverage, dependencies, and cross-compilation use `cargo-llvm-cov`, `cargo-audit`, `cargo-deny`, `cargo-machete`, `cargo-udeps`, `cargo-hack`, `cargo-edit`, `cargo-outdated`, and `cargo-zigbuild`.
+
+For Rust mutation testing, run `cargo mutants` from the repository root. The temporary workspace includes the desktop bundle's license files and skips files ignored by Git.
+
+## Upstream downloads and updates
+
+These installers come from [upstream releases](https://github.com/kirodotdev-labs/session-inspector-for-kiro/releases). For the architecture and performance changes described here, [build this fork from source](#build-from-source).
+
+[macOS Apple Silicon](https://github.com/kirodotdev-labs/session-inspector-for-kiro/releases/latest/download/Kiro-Sessions-Inspector-macOS-Apple-Silicon.dmg) · [macOS Intel](https://github.com/kirodotdev-labs/session-inspector-for-kiro/releases/latest/download/Kiro-Sessions-Inspector-macOS-Intel.dmg) · [Windows x64](https://github.com/kirodotdev-labs/session-inspector-for-kiro/releases/latest/download/Kiro-Sessions-Inspector-Windows-x64.exe) · [Linux x64 AppImage](https://github.com/kirodotdev-labs/session-inspector-for-kiro/releases/latest/download/Kiro-Sessions-Inspector-Linux-x64.AppImage)
+
+Upstream macOS builds use ad hoc signing and lack notarization. Windows installers are unsigned. Your operating system may warn or block installation. Follow your organization's security policy.
+
+The desktop app checks the [configured upstream feed](src-tauri/tauri.conf.json) on launch and when you choose **Settings → Check for updates**. Checking requires GitHub access. **Install & restart** applies the offered upstream build. To stay on this fork, rebuild from its source when you want to update.
 
 ## Documentation and contributing
 
 - [Contributing guidelines](CONTRIBUTING.md) and [Code of Conduct](CODE_OF_CONDUCT.md)
-- [Release and updater guide](docs/RELEASING.md)
+- [Release and updater guide](docs/RELEASING.md) and [upstream build history](https://github.com/kirodotdev-labs/session-inspector-for-kiro/actions/workflows/release.yml)
+- [Performance methodology and reference measurements](docs/PERFORMANCE.md)
 
-For bugs and feature requests, use the
-[issue tracker](https://github.com/kirodotdev-labs/session-inspector-for-kiro/issues).
-Include your app version, operating system, and steps to reproduce. Redact
-private prompts, paths, credentials, and tool output from any attachments.
+For issues specific to this fork, include the commit, operating system, and steps to reproduce. Use the [upstream issue tracker](https://github.com/kirodotdev-labs/session-inspector-for-kiro/issues) for bugs reproducible in an upstream release. Redact private prompts, paths, credentials, and tool output from attachments.
 
-**Security issues:** follow the
-[private reporting instructions](CONTRIBUTING.md#security-issue-notifications)
-rather than opening a public issue.
+Report security concerns through the [private reporting instructions](CONTRIBUTING.md#security-issue-notifications).
 
 ## License
 
-Licensed under [Apache-2.0](LICENSE).
-[Notices](NOTICE) · [Third-party licenses](THIRD-PARTY-LICENSES)
+[Apache-2.0](LICENSE) · [Notices](NOTICE) · [Third-party licenses](THIRD-PARTY-LICENSES)

@@ -1,3 +1,8 @@
+/** Label a count with its singular or plural form. */
+export function formatCount(count: number, label: string, plural = label + "s"): string {
+  return `${count.toLocaleString()} ${count === 1 ? label : plural}`;
+}
+
 /** Format a millisecond duration as a compact human string (e.g. "2h 14m", "45m 12s", "1d 3h"). */
 export function formatDuration(ms: number): string {
   if (!ms || ms <= 0) return "0m";

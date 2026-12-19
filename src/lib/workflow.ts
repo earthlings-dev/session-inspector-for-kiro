@@ -1,4 +1,5 @@
 import type { WorkflowNode, WorkflowRun, Workspace } from "../App";
+import type { SessionWorkflowContext } from "../components/SessionView";
 
 /** Every node of the run's tree, depth-first in display order. */
 export function flattenNodes(nodes: WorkflowNode[]): WorkflowNode[] {
@@ -29,20 +30,26 @@ export function statusLabel(status: string | null): string {
 }
 
 export function nodeDuration(n: WorkflowNode): number | null {
-  return n.startedAt != null && n.endedAt != null && n.endedAt > n.startedAt
-    ? n.endedAt - n.startedAt
-    : null;
+  return n.startedAt != null && n.endedAt != null && n.endedAt > n.startedAt ? n.endedAt - n.startedAt : null;
 }
 
-/** The workflow run (and its backing workspace id) a session is a step of. */
-export function findRunForSession(
-  workspaces: Workspace[],
-  sessionId: string,
-): { run: WorkflowRun; workspaceId: string } | null {
+/** Preserve the first matching parent and run, even across workspace boundaries. */
+export function workflowIndex(workspaces: Workspace[]) {
+  const parents = new Map<string, SessionWorkflowContext["parent"]>();
+  const steps = new Map<string, SessionWorkflowContext>();
   for (const ws of workspaces) {
-    for (const run of ws.workflows ?? []) {
-      if (runSessionIds(run).has(sessionId)) return { run, workspaceId: ws.id };
+    for (const session of ws.sessions) {
+      if (!parents.has(session.id)) parents.set(session.id, { workspaceId: ws.id, title: session.title });
     }
   }
-  return null;
+  for (const ws of workspaces) {
+    for (const run of ws.workflows ?? []) {
+      const parent = run.parentSessionId ? (parents.get(run.parentSessionId) ?? null) : null;
+      const context = { run, workspaceId: ws.id, parent };
+      for (const id of runSessionIds(run)) {
+        if (!steps.has(id)) steps.set(id, context);
+      }
+    }
+  }
+  return steps;
 }

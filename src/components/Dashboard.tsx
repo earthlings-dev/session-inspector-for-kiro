@@ -1,33 +1,24 @@
-import { useEffect, useState } from "react";
+import { createEffect, createSignal, Show } from "solid-js";
 import {
-  Coins,
   Activity,
-  Layers,
-  FolderOpen,
-  TrendingUp,
   Clock,
+  Coins,
+  FolderOpen,
+  Layers,
   LoaderCircle,
+  TrendingUp,
   Workflow,
-} from "lucide-react";
-import { clsx } from "clsx";
-import { formatDuration } from "../lib/format";
-import type { Source } from "../lib/source";
-import {
-  ALL_SOURCES,
-  SOURCE_BADGE_CLASS,
-  SOURCE_DISPLAY_NAMES,
-  SOURCE_FILL_CLASS,
-  SOURCE_LABELS,
-  SOURCE_TEXT_CLASS,
-} from "../lib/source";
+} from "@lucide/solid";
+import { assignInlineVars } from "@vanilla-extract/dynamic";
+import { getDashboard, getUnifiedDashboard, getWorkspaceDashboard, isDesktop } from "../lib/api";
+import { useApplication } from "../lib/application";
+import { useLatestRequest } from "../lib/useLatestRequest";
+import { formatCount, formatDuration } from "../lib/format";
+import { ALL_SOURCES, SOURCE_DISPLAY_NAMES, SOURCE_LABELS, type Source } from "../lib/source";
 import { SourceIcon } from "./SourceIcon";
 import { ActivityHeatmap } from "./ActivityHeatmap";
-import { useSettings } from "../lib/useSettings";
-import {
-  getDashboard,
-  getUnifiedDashboard,
-  getWorkspaceDashboard,
-} from "../lib/api";
+import * as s from "../styles/dashboard.css.ts";
+import * as ui from "../styles/base.css.ts";
 
 interface DailyStats {
   date: string;
@@ -87,97 +78,97 @@ interface DashboardData {
     duration: number;
     source: Source;
   }[];
-  sourceStats: Record<
-    Source,
-    { sessions: number; executions: number; cost: number }
-  >;
+  sourceStats: Record<Source, { sessions: number; executions: number; cost: number }>;
 }
 
 interface DashboardProps {
+  revision?: number;
   /** When set, the dashboard is scoped to a single workspace path. */
   workspacePath?: string;
   /** Display name for the scoped workspace (used in the heading). */
   workspaceName?: string;
 }
 
-export function Dashboard({ workspacePath, workspaceName }: DashboardProps = {}) {
-  const [data, setData] = useState<DashboardData | null>(null);
-  const [loading, setLoading] = useState(true);
-  // When non-unified sessions are hidden, every dashboard (main + per-workspace)
-  // scopes to Unified sessions only; otherwise it shows all sources.
-  const { showNonUnified } = useSettings();
+export function Dashboard(props: DashboardProps) {
+  const { settings } = useApplication();
+  const [report, setReport] = createSignal<DashboardData | null>(null);
+  const [error, setError] = createSignal("");
+  const request = useLatestRequest();
+  if (!isDesktop()) return <div class={ui.empty}>Open the desktop app to see local session statistics.</div>;
 
-  // Show the spinner as soon as the query changes (adjusting state during
-  // render rather than inside the fetch effect). `loading` starts out true
-  // for the initial mount.
-  const queryKey = JSON.stringify([workspacePath ?? null, showNonUnified]);
-  const [loadingKey, setLoadingKey] = useState(queryKey);
-  if (loadingKey !== queryKey) {
-    setLoadingKey(queryKey);
-    setLoading(true);
-  }
-
-  useEffect(() => {
-    const promise = workspacePath
-      ? getWorkspaceDashboard<DashboardData>(
-          workspacePath,
-          showNonUnified ? undefined : "unified",
-        )
-      : showNonUnified
-        ? getDashboard<DashboardData>()
-        : getUnifiedDashboard<DashboardData>();
-    promise
-      .then((d) => {
-        setData(d);
-        setLoading(false);
-      })
-      .catch(() => setLoading(false));
-  }, [workspacePath, showNonUnified]);
-
-  if (loading)
-    return (
-      <div className="flex items-center justify-center h-full text-[var(--text-secondary)] gap-2">
-        <LoaderCircle size={16} className="animate-spin" />
-        Loading dashboard...
-      </div>
-    );
-  if (!data)
-    return (
-      <div className="flex items-center justify-center h-full text-[var(--text-secondary)]">
-        Failed to load dashboard
-      </div>
-    );
-
-  const title = workspaceName
-    ? `${workspaceName} — Dashboard`
-    : "Usage Dashboard";
-
-  if (!showNonUnified && data.totalSessions === 0) {
-    return (
-      <div className="max-w-5xl mx-auto p-6 space-y-3">
-        <h2 className="text-lg font-medium">{title}</h2>
-        <p className="text-sm text-[var(--text-secondary)]">
-          No unified sessions yet. Going forward, IDE and CLI both write the
-          unified format.
+  createEffect(
+    () => ({ path: props.workspacePath, all: settings.showNonUnified(), revision: props.revision }),
+    ({ path, all }, previous) => {
+      if (!previous || previous.path !== path || previous.all !== all) setReport(null);
+      setError("");
+      void request.run(
+        () =>
+          path
+            ? getWorkspaceDashboard<DashboardData>(path, all ? undefined : "unified")
+            : all
+              ? getDashboard<DashboardData>()
+              : getUnifiedDashboard<DashboardData>(),
+        setReport,
+        setError,
+      );
+    },
+  );
+  const title = () => (props.workspaceName ? props.workspaceName + " — Dashboard" : "Usage Dashboard");
+  return (
+    <>
+      <Show when={error()}>
+        <p role="alert" class={ui.error}>
+          {error()}
         </p>
-      </div>
-    );
-  }
+      </Show>
+      <Show
+        when={report()}
+        keyed
+        fallback={
+          !error() && (
+            <div class={ui.empty}>
+              <LoaderCircle class={ui.spinner} size={16} /> Loading dashboard…
+            </div>
+          )
+        }
+      >
+        {(reportData) =>
+          !settings.showNonUnified() && reportData.totalSessions === 0 ? (
+            <section class={ui.page}>
+              <h2 class={ui.title}>{title()}</h2>
+              <p class={ui.subtitle}>No unified sessions yet.</p>
+            </section>
+          ) : (
+            <Charts data={reportData} title={title()} showNonUnified={settings.showNonUnified()} />
+          )
+        }
+      </Show>
+    </>
+  );
+}
 
+function Charts({
+  data,
+  title,
+  showNonUnified,
+}: {
+  data: DashboardData;
+  title: string;
+  showNonUnified: boolean;
+}) {
   // Sources present in this dataset, in a stable order — drives the source
   // cards, chart legends, and stacked bars below.
-  const presentSources = ALL_SOURCES.filter(
-    (s) => (data.sourceStats?.[s]?.sessions ?? 0) > 0,
-  );
+  const presentSources = ALL_SOURCES.filter((s) => (data.sourceStats?.[s]?.sessions ?? 0) > 0);
 
   const last30 = (() => {
     const days: DailyStats[] = [];
+    const byDate = new Map(data.daily.map((day) => [day.date, day]));
     const today = new Date();
     for (let i = 29; i >= 0; i--) {
       const d = new Date(today);
       d.setDate(today.getDate() - i);
       const key = d.toISOString().slice(0, 10);
-      const existing = data.daily.find((x) => x.date === key);
+      const existing = byDate.get(key);
       days.push(existing || { date: key, ...BLANK_DAY });
     }
     return days;
@@ -219,464 +210,170 @@ export function Dashboard({ workspacePath, workspaceName }: DashboardProps = {})
   }
   weeks.sort((a, b) => a.week.localeCompare(b.week));
 
+  const recent = weeks.slice(-8);
+  const peak = Math.max(0.01, ...recent.map((week) => week.cost));
+  const metrics = [
+    [Coins, "Total Credits", data.totalCost.toFixed(1)],
+    [Layers, "Sessions", data.totalSessions],
+    [Workflow, "Workflows", data.totalWorkflows],
+    [Activity, "Executions", data.totalExecutions],
+    [Clock, "Total Time", formatDuration(data.totalDuration)],
+    [TrendingUp, "Avg/Session", (data.totalCost / Math.max(data.totalSessions, 1)).toFixed(2)],
+  ] as const;
+  const legend = () =>
+    showNonUnified && (
+      <div class={s.legend}>
+        {presentSources.map((source) => (
+          <span class={ui.sourceText[source]}>● {SOURCE_LABELS[source]}</span>
+        ))}
+      </div>
+    );
   return (
-    <div className="max-w-5xl mx-auto p-6 space-y-6">
-      <h2 className="text-lg font-medium">{title}</h2>
-
-      {/* Summary cards */}
-      <div className="grid grid-cols-6 gap-4">
-        <StatCard
-          icon={<Coins size={16} />}
-          label="Total Credits"
-          value={data.totalCost.toFixed(1)}
-        />
-        <StatCard
-          icon={<Layers size={16} />}
-          label="Sessions"
-          value={String(data.totalSessions)}
-        />
-        <StatCard
-          icon={<Workflow size={16} />}
-          label="Workflows"
-          value={String(data.totalWorkflows)}
-        />
-        <StatCard
-          icon={<Activity size={16} />}
-          label="Executions"
-          value={String(data.totalExecutions)}
-        />
-        <StatCard
-          icon={<Clock size={16} />}
-          label="Total Time"
-          value={formatDuration(data.totalDuration)}
-        />
-        <StatCard
-          icon={<TrendingUp size={16} />}
-          label="Avg/Session"
-          value={(data.totalCost / Math.max(data.totalSessions, 1)).toFixed(2)}
-        />
-      </div>
-
-      {/* Source breakdown — only sources present in this dataset */}
-      {data.sourceStats && presentSources.length > 0 && (
-        <div
-          className="grid gap-4"
-          style={{
-            gridTemplateColumns: `repeat(${presentSources.length}, minmax(0, 1fr))`,
-          }}
-        >
-          {presentSources.map((source) => (
-            <SourceCard
-              key={source}
-              source={source}
-              stats={data.sourceStats[source]}
-              totalSessions={data.totalSessions}
-              totalCost={data.totalCost}
-              showLabel={showNonUnified}
-            />
-          ))}
-        </div>
-      )}
-
-      {/* Activity heat map */}
-      <ActivityHeatmap daily={data.daily} />
-
-      {/* Daily activity chart (last 30 days) */}
-      <div className="bg-[var(--bg-secondary)] border border-[var(--border)] rounded-lg p-4">
-        <div className="flex items-center justify-between mb-3">
-          <h3 className="text-sm font-medium text-[var(--text-secondary)]">
-            Daily Activity (Last 30 Days)
-          </h3>
-          {showNonUnified && <SourceLegend sources={presentSources} />}
-        </div>
-        <div className="flex items-end gap-px" style={{ height: "128px" }}>
-          {last30.map((d) => {
-            const total = d.cost;
-            const totalH =
-              total > 0 ? Math.max(4, Math.round((total / maxCost) * 120)) : 0;
-            // Stack segments in source order; each segment's height is
-            // proportional to its share of the day's total cost.
-            let remaining = totalH;
-            const segments = presentSources.map((source, idx) => {
-              if (idx === presentSources.length - 1) {
-                const h = remaining;
-                remaining = 0;
-                return { source, h };
-              }
-              const ratio = total > 0 ? costFor(d, source) / total : 0;
-              const h = total > 0 ? Math.round(totalH * ratio) : 0;
-              remaining -= h;
-              return { source, h };
-            });
-            return (
-              <div
-                key={d.date}
-                className="flex-1 flex flex-col items-center gap-px group relative"
-              >
-                <div className="absolute bottom-full mb-1 hidden group-hover:block bg-[var(--bg-tertiary)] border border-[var(--border)] rounded px-2 py-1 text-xs whitespace-nowrap z-10">
-                  {d.date}: {total.toFixed(2)} cr (
-                  {presentSources
-                    .map((s) => `${costFor(d, s).toFixed(2)} ${SOURCE_LABELS[s]}`)
-                    .join(" · ")}
-                  ), {d.executions} execs
-                </div>
-                <div
-                  className="w-full flex flex-col justify-end overflow-hidden rounded-t"
-                  style={{ height: `${totalH}px` }}
-                >
-                  {segments
-                    .slice()
-                    .reverse()
-                    .map(
-                      ({ source, h }) =>
-                        h > 0 && (
-                          <div
-                            key={source}
-                            className={clsx(
-                              SOURCE_FILL_CLASS[source],
-                              "w-full opacity-80 group-hover:opacity-100 transition-opacity",
-                            )}
-                            style={{ height: `${h}px` }}
-                          />
-                        ),
-                    )}
-                </div>
-              </div>
-            );
-          })}
-        </div>
-        <div
-          className="flex gap-px mt-1 text-[10px] font-mono text-[var(--text-secondary)]"
-          aria-hidden
-        >
-          {last30.map((d) => {
-            const dow = new Date(`${d.date}T12:00:00Z`).getUTCDay();
-            const letter = ["S", "M", "T", "W", "T", "F", "S"][dow];
-            const isWeekend = dow === 0 || dow === 6;
-            return (
-              <span
-                key={`dow-${d.date}`}
-                className={clsx(
-                  "flex-1 text-center",
-                  isWeekend && "text-[var(--text-primary)]/50",
-                )}
-              >
-                {letter}
-              </span>
-            );
-          })}
-        </div>
-        <div className="flex justify-between text-xs text-[var(--text-secondary)] mt-1">
-          <span>{last30[0]?.date}</span>
-          <span>{last30.at(-1)?.date}</span>
-        </div>
-      </div>
-
-      {/* Weekly trend */}
-      <div className="bg-[var(--bg-secondary)] border border-[var(--border)] rounded-lg p-4">
-        <div className="flex items-center justify-between mb-3">
-          <h3 className="text-sm font-medium text-[var(--text-secondary)]">
-            Weekly Spend
-          </h3>
-          {showNonUnified && <SourceLegend sources={presentSources} />}
-        </div>
-        <div className="space-y-1">
-          {weeks.slice(-8).map((w) => {
-            const maxWeekCost = Math.max(
-              ...weeks.slice(-8).map((x) => x.cost),
-              0.01,
-            );
-            const totalPct = (w.cost / maxWeekCost) * 100;
-            return (
-              <div key={w.week} className="flex items-center gap-2 text-xs">
-                <span className="w-20 text-[var(--text-secondary)]">
-                  {w.week}
-                </span>
-                <div className="flex-1 h-4 bg-[var(--bg-tertiary)] rounded overflow-hidden flex">
-                  {presentSources.map((source) => {
-                    const pct =
-                      w.cost > 0
-                        ? (w.costBySource[source] / w.cost) * totalPct
-                        : 0;
-                    return (
-                      <div
-                        key={source}
-                        className={clsx(SOURCE_FILL_CLASS[source], "h-full opacity-85")}
-                        style={{ width: `${pct}%` }}
-                        title={`${SOURCE_LABELS[source]} ${w.costBySource[source].toFixed(2)} cr`}
-                      />
-                    );
-                  })}
-                </div>
-                <span className="w-20 text-right text-[var(--text-primary)]">
-                  {w.cost.toFixed(1)} cr
-                </span>
-              </div>
-            );
-          })}
-        </div>
-      </div>
-
-      {/* Mode & Model breakdown */}
-      <div
-        className={clsx(
-          "grid gap-4",
-          showNonUnified ? "grid-cols-3" : "grid-cols-2",
-        )}
-      >
-        {showNonUnified && (
-          <div className="bg-[var(--bg-secondary)] border border-[var(--border)] rounded-lg p-4">
-            <h3 className="text-sm font-medium mb-3 text-[var(--text-secondary)]">
-              Session Type
-            </h3>
-            <div className="space-y-2">
-              {Object.entries(data.sessionTypes || {})
-                .sort((a, b) => b[1] - a[1])
-                .map(([type, count]) => {
-                  const pct = (count / data.totalSessions) * 100;
-                  return (
-                    <div key={type} className="space-y-1">
-                      <div className="flex justify-between text-xs">
-                        <span className="text-[var(--text-primary)] capitalize">
-                          {type}
-                        </span>
-                        <span className="text-[var(--text-secondary)]">
-                          {count} ({pct.toFixed(0)}%)
-                        </span>
-                      </div>
-                      <div className="h-2 bg-[var(--bg-tertiary)] rounded overflow-hidden">
-                        <div
-                          className={clsx(
-                            "h-full rounded",
-                            type === "spec"
-                              ? "bg-blue-500"
-                              : type === "cli"
-                                ? "bg-emerald-500"
-                                : type === "unified"
-                                  ? "bg-violet-500"
-                                  : "bg-purple-500",
-                          )}
-                          style={{ width: `${pct}%` }}
-                        />
-                      </div>
-                    </div>
-                  );
-                })}
-            </div>
+    <div class={ui.page}>
+      <h2 class={ui.title}>{title}</h2>
+      <div class={s.metrics}>
+        {metrics.map(([Icon, label, value]) => (
+          <div class={s.metric}>
+            <span class={s.label}>
+              <Icon size={15} /> {label}
+            </span>
+            <strong class={s.number}>{value}</strong>
           </div>
-        )}
-
-        <div className="bg-[var(--bg-secondary)] border border-[var(--border)] rounded-lg p-4">
-          <h3 className="text-sm font-medium mb-3 text-[var(--text-secondary)]">
-            Autonomy Mode
-          </h3>
-          <div className="space-y-2">
-            {Object.entries(data.autonomyModes || {})
-              .sort((a, b) => b[1] - a[1])
-              .map(([mode, count]) => {
-                const pct = (count / data.totalSessions) * 100;
-                return (
-                  <div key={mode} className="space-y-1">
-                    <div className="flex justify-between text-xs">
-                      <span className="text-[var(--text-primary)]">{mode}</span>
-                      <span className="text-[var(--text-secondary)]">
-                        {count} ({pct.toFixed(0)}%)
-                      </span>
-                    </div>
-                    <div className="h-2 bg-[var(--bg-tertiary)] rounded overflow-hidden">
-                      <div
-                        className={clsx(
-                          "h-full rounded",
-                          mode === "Autopilot"
-                            ? "bg-green-500"
-                            : "bg-amber-500",
-                        )}
-                        style={{ width: `${pct}%` }}
-                      />
-                    </div>
-                  </div>
-                );
-              })}
-          </div>
-        </div>
-
-        <div className="bg-[var(--bg-secondary)] border border-[var(--border)] rounded-lg p-4">
-          <h3 className="text-sm font-medium mb-3 text-[var(--text-secondary)]">
-            Model Usage
-          </h3>
-          <div className="space-y-2">
-            {Object.entries(data.modelSessions || {})
-              .sort((a, b) => b[1] - a[1])
-              .map(([model, count]) => {
-                const pct = (count / data.totalSessions) * 100;
-                return (
-                  <div key={model} className="space-y-1">
-                    <div className="flex justify-between text-xs">
-                      <span className="text-[var(--text-primary)] truncate mr-2">
-                        {model}
-                      </span>
-                      <span className="text-[var(--text-secondary)] shrink-0">
-                        {count}
-                      </span>
-                    </div>
-                    <div className="h-2 bg-[var(--bg-tertiary)] rounded overflow-hidden">
-                      <div
-                        className="h-full rounded bg-[var(--accent)]"
-                        style={{ width: `${pct}%` }}
-                      />
-                    </div>
-                  </div>
-                );
-              })}
-          </div>
-        </div>
+        ))}
       </div>
-
-      {/* Top workspaces */}
-      <div className="bg-[var(--bg-secondary)] border border-[var(--border)] rounded-lg p-4">
-        <h3 className="text-sm font-medium mb-3 text-[var(--text-secondary)]">
-          Top Workspaces by Spend
-        </h3>
-        <div className="space-y-2">
-          {data.workspaces.slice(0, 10).map((ws) => (
-            <div
-              key={`${ws.source}:${ws.name}`}
-              className="flex items-center gap-3 text-sm"
-            >
-              {ws.source === "ide" ? (
-                <FolderOpen
-                  size={14}
-                  className="text-[var(--text-secondary)]"
-                />
-              ) : (
-                <SourceIcon source={ws.source} size={14} />
-              )}
-              <span className="flex-1 truncate text-[var(--text-primary)]">
-                {ws.name}
-              </span>
+      <div class={s.groups}>
+        {presentSources.map((source) => {
+          const stats = data.sourceStats[source];
+          return (
+            <section class={s.source[source]}>
               {showNonUnified && (
-                <span
-                  className={clsx(
-                    "text-[10px] px-1.5 py-0.5 rounded uppercase tracking-wide font-semibold border",
-                    SOURCE_BADGE_CLASS[ws.source],
-                  )}
-                >
-                  {ws.source}
-                </span>
+                <strong class={ui.sourceText[source]}>
+                  <SourceIcon source={source} /> {SOURCE_DISPLAY_NAMES[source]}
+                </strong>
               )}
-              <span className="text-xs text-[var(--text-secondary)]">
-                {ws.sessions} sessions
-              </span>
-              <span className="text-xs text-[var(--text-secondary)]">
-                {ws.executions} execs
-              </span>
-              <span className="flex items-center gap-1 text-xs text-[var(--text-secondary)] w-20 justify-end">
-                <Clock size={11} /> {formatDuration(ws.duration ?? 0)}
-              </span>
-              <span className="text-sm font-medium w-20 text-right">
-                {ws.cost.toFixed(1)} cr
+              <div class={s.breakdown}>
+                <span>
+                  {stats.sessions}
+                  <small class={s.annotation}>Sessions ({percent(stats.sessions, data.totalSessions)})</small>
+                </span>
+                <span>
+                  {stats.executions}
+                  <small class={s.annotation}>Executions</small>
+                </span>
+                <span>
+                  {stats.cost.toFixed(1)}
+                  <small class={s.annotation}>Credits ({percent(stats.cost, data.totalCost)})</small>
+                </span>
+              </div>
+            </section>
+          );
+        })}
+      </div>
+      <ActivityHeatmap daily={data.daily} />
+      <section class={s.chart}>
+        <header class={ui.sectionHeader}>
+          <h3 class={ui.sectionTitle}>Daily Activity (Last 30 Days)</h3>
+          {legend()}
+        </header>
+        <div class={s.daily}>
+          {last30.map((day) => {
+            const height = day.cost > 0 ? Math.max(4, Math.round((day.cost / maxCost) * 120)) : 0;
+            const amounts = presentSources.map(
+              (source) => `${costFor(day, source).toFixed(2)} ${SOURCE_LABELS[source]}`,
+            );
+            return (
+              <div class={s.day} title={`${day.date} · ${day.cost.toFixed(2)} cr (${amounts.join(" · ")})`}>
+                <div class={s.bars} style={assignInlineVars({ [s.barHeight]: height + "px" })}>
+                  {presentSources.map((source) => (
+                    <div class={s.dailyPart[source]} style={share(costFor(day, source), day.cost)} />
+                  ))}
+                </div>
+                {"SMTWTFS"[new Date(day.date).getUTCDay()]}
+              </div>
+            );
+          })}
+        </div>
+      </section>
+      <section class={s.chart}>
+        <header class={ui.sectionHeader}>
+          <h3 class={ui.sectionTitle}>Weekly Spend</h3>
+          {legend()}
+        </header>
+        {recent.map((week) => (
+          <div class={s.week}>
+            <span>{week.week}</span>
+            <div class={s.track}>
+              {presentSources.map((source) => (
+                <span
+                  class={s.weekly[source]}
+                  style={share(week.costBySource[source], peak)}
+                  title={`${SOURCE_LABELS[source]} ${week.costBySource[source].toFixed(2)} cr`}
+                />
+              ))}
+            </div>
+            <span class={s.amount}>{week.cost.toFixed(1)} cr</span>
+          </div>
+        ))}
+      </section>
+      <div class={s.groups}>
+        {showNonUnified && (
+          <Distribution title="Session Type" counts={data.sessionTypes} total={data.totalSessions} />
+        )}
+        <Distribution title="Autonomy Mode" counts={data.autonomyModes} total={data.totalSessions} />
+        <Distribution title="Model Usage" counts={data.modelSessions} total={data.totalSessions} />
+      </div>
+      <section class={s.chart}>
+        <h3 class={ui.sectionTitle}>Top Workspaces by Spend</h3>
+        {data.workspaces.slice(0, 10).map((ws) => (
+          <div class={s.project}>
+            {ws.source === "ide" ? <FolderOpen size={15} /> : <SourceIcon source={ws.source} />}
+            <span class={s.name}>{ws.name}</span>
+            {showNonUnified && <span class={ui.badge[ws.source]}>{ws.source}</span>}
+            <span class={s.annotation}>{formatCount(ws.sessions, "session")}</span>
+            <span class={s.annotation}>{formatCount(ws.executions, "exec")}</span>
+            <strong class={s.amount}>{ws.cost.toFixed(1)} cr</strong>
+          </div>
+        ))}
+      </section>
+    </div>
+  );
+}
+
+function percent(amount: number, total: number, digits = 0) {
+  return (total ? (amount / total) * 100 : 0).toFixed(digits) + "%";
+}
+
+function share(amount: number, total: number) {
+  return assignInlineVars({ [s.share]: percent(amount, total, 4) });
+}
+
+function Distribution({
+  title,
+  counts,
+  total,
+}: {
+  title: string;
+  counts: Record<string, number>;
+  total: number;
+}) {
+  return (
+    <section class={s.chart}>
+      <h3 class={ui.sectionTitle}>{title}</h3>
+      {Object.entries(counts)
+        .sort((a, b) => b[1] - a[1])
+        .map(([name, count]) => (
+          <div class={s.distribution}>
+            <div class={s.summary}>
+              <span class={s.name}>{name}</span>
+              <span>
+                {count} ({percent(count, total)})
               </span>
             </div>
-          ))}
-        </div>
-      </div>
-    </div>
-  );
-}
-
-function StatCard({
-  icon,
-  label,
-  value,
-}: {
-  icon: React.ReactNode;
-  label: string;
-  value: string;
-}) {
-  return (
-    <div className="bg-[var(--bg-secondary)] border border-[var(--border)] rounded-lg p-4">
-      <div className="flex items-center gap-2 text-[var(--text-secondary)] text-xs mb-1">
-        {icon} {label}
-      </div>
-      <div className="text-2xl font-semibold text-[var(--text-primary)]">
-        {value}
-      </div>
-    </div>
-  );
-}
-
-function SourceLegend({ sources }: { sources: Source[] }) {
-  return (
-    <div className="flex items-center gap-3 text-[10px] text-[var(--text-secondary)]">
-      {sources.map((s) => (
-        <span key={s} className="flex items-center gap-1">
-          <span className={clsx("w-2.5 h-2.5 rounded-sm", SOURCE_FILL_CLASS[s])} />{" "}
-          {SOURCE_LABELS[s]}
-        </span>
-      ))}
-    </div>
-  );
-}
-
-function SourceCard({
-  source,
-  stats,
-  totalSessions,
-  totalCost,
-  showLabel = true,
-}: {
-  source: Source;
-  stats: { sessions: number; executions: number; cost: number };
-  totalSessions: number;
-  totalCost: number;
-  showLabel?: boolean;
-}) {
-  const pct = totalSessions > 0 ? (stats.sessions / totalSessions) * 100 : 0;
-  const costPct = totalCost > 0 ? (stats.cost / totalCost) * 100 : 0;
-  const cardBgClass: Record<Source, string> = {
-    ide: "bg-[var(--accent)]/5 border-[var(--accent)]/30",
-    cli: "bg-emerald-500/5 border-emerald-500/30",
-    unified: "bg-violet-500/5 border-violet-500/30",
-  };
-  return (
-    <div className={clsx("border rounded-lg p-4", cardBgClass[source])}>
-      {showLabel && (
-        <div
-          className={clsx(
-            "flex items-center gap-2 text-xs font-semibold uppercase tracking-wide mb-3",
-            SOURCE_TEXT_CLASS[source],
-          )}
-        >
-          <SourceIcon source={source} size={14} />
-          {SOURCE_DISPLAY_NAMES[source]}
-        </div>
-      )}
-      <div className="grid grid-cols-3 gap-3 text-xs">
-        <div>
-          <div className="text-[var(--text-secondary)]">Sessions</div>
-          <div className="text-xl font-semibold text-[var(--text-primary)]">
-            {stats.sessions}
+            <div class={s.track}>
+              <span class={s.ratio} style={share(count, total)} />
+            </div>
           </div>
-          <div className="text-[10px] text-[var(--text-secondary)]">
-            {pct.toFixed(0)}% of all
-          </div>
-        </div>
-        <div>
-          <div className="text-[var(--text-secondary)]">Executions</div>
-          <div className="text-xl font-semibold text-[var(--text-primary)]">
-            {stats.executions}
-          </div>
-        </div>
-        <div>
-          <div className="text-[var(--text-secondary)]">Credits</div>
-          <div className="text-xl font-semibold text-[var(--text-primary)]">
-            {stats.cost.toFixed(1)}
-          </div>
-          <div className="text-[10px] text-[var(--text-secondary)]">
-            {costPct.toFixed(0)}% of spend
-          </div>
-        </div>
-      </div>
-    </div>
+        ))}
+    </section>
   );
 }

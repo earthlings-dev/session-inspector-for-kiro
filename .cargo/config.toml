@@ -1,0 +1,15 @@
+include = [{ path = "local.toml", optional = true }]
+
+# Release jobs collect desktop bundles from this directory.
+build.target-dir = "src-tauri/target"
+
+# Use the system GTK and WebKitGTK packages on Ubuntu.
+env.PKG_CONFIG = "/usr/bin/pkg-config"
+
+alias.xtest   = ["test",   "--workspace", "--all-targets", "--all-features"]
+alias.xcheck  = ["check",  "--workspace", "--all-targets", "--all-features"]
+alias.xclippy = ["clippy", "--workspace", "--all-targets", "--all-features"]
+alias.xdoc    = ["doc",    "--workspace", "--all-features", "--no-deps"]
+alias.xbuild  = ["build",  "--workspace", "--all-targets", "--all-features", "--release"]
+term.verbose = false
+term.color   = "auto"

@@ -1,14 +1,12 @@
 /**
- * Thin data-fetching layer used by App.tsx and Dashboard.tsx. Calls into the
- * Rust backend (see `src-tauri/src/commands.rs`) via Tauri's `invoke()`. The
- * app is desktop-only; there is no web/HTTP backend.
+ * The desktop views use Tauri's `invoke()` to call the commands registered in `src-tauri/src/backend.rs`.
  */
 import { invoke } from "@tauri-apps/api/core";
 import type { Workspace, SessionDetail, Source } from "../App";
 
 /**
  * True when running inside the Tauri desktop shell. The app is desktop-only,
- * but the UI can still be loaded in a plain browser via `vite dev`/`preview`
+ * but the UI can still be loaded in a plain browser via `bun run dev` or `bun run preview`
  * where the Tauri APIs are absent — features that call native commands guard
  * on this to fail gracefully instead of throwing.
  */
@@ -16,8 +14,8 @@ export function isDesktop(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }
 
-export async function listWorkspaces(): Promise<Workspace[]> {
-  return invoke<Workspace[]>("list_workspaces");
+export async function listWorkspaces(refresh = false): Promise<Workspace[]> {
+  return invoke<Workspace[]>("list_workspaces", { refresh });
 }
 
 export async function getSessionDetail(

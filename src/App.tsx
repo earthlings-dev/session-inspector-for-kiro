@@ -1,9 +1,10 @@
-import { useState, useEffect, useCallback } from "react";
-import { LoaderCircle } from "lucide-react";
-import { clsx } from "clsx";
+import { createMemo, createSignal, Match, onSettled, Show, Switch } from "solid-js";
+import { LoaderCircle } from "@lucide/solid";
+import * as s from "./styles/shell.css.ts";
+import * as ui from "./styles/base.css.ts";
+import { listen } from "@tauri-apps/api/event";
 import { Sidebar } from "./components/Sidebar";
 import { SessionView } from "./components/SessionView";
-import type { SessionWorkflowContext } from "./components/SessionView";
 import { Dashboard } from "./components/Dashboard";
 import { AnalyzeView } from "./components/AnalyzeView";
 import { SearchView } from "./components/SearchView";
@@ -11,18 +12,13 @@ import { SettingsView } from "./components/SettingsView";
 import { Tabs } from "./components/Tabs";
 import { UpdateBanner } from "./components/UpdateBanner";
 import type { Source } from "./lib/source";
-import { listWorkspaces, getSessionDetail } from "./lib/api";
-import { findRunForSession } from "./lib/workflow";
+import { listWorkspaces, getSessionDetail, isDesktop } from "./lib/api";
+import { workflowIndex } from "./lib/workflow";
+import { useLatestRequest } from "./lib/useLatestRequest";
 
 export type { Source };
 
-export type View =
-  | "dashboard"
-  | "session"
-  | "workspace"
-  | "search"
-  | "analyze"
-  | "settings";
+export type View = "dashboard" | "session" | "workspace" | "search" | "analyze" | "settings";
 
 export interface Workspace {
   id: string;
@@ -119,157 +115,148 @@ export interface SessionDetail {
   }[];
 }
 
-/** The workflow run a session is a step of, with its launching session. */
-function workflowContextFor(
-  workspaces: Workspace[],
-  sessionId: string,
-): SessionWorkflowContext | null {
-  const found = findRunForSession(workspaces, sessionId);
-  if (!found) return null;
-  const parentId = found.run.parentSessionId;
-  let parent: SessionWorkflowContext["parent"] = null;
-  for (const ws of parentId ? workspaces : []) {
-    const s = ws.sessions.find((x) => x.id === parentId);
-    if (s) {
-      parent = { workspaceId: ws.id, title: s.title };
-      break;
-    }
-  }
-  return { ...found, parent };
+function IndexProgress() {
+  const [progress, setProgress] = createSignal<[number, number]>([0, 0]);
+  onSettled(() => {
+    if (!isDesktop()) return undefined;
+    const listener = listen<[number, number]>("index-progress", ({ payload }) => setProgress(payload));
+    return () => {
+      void listener.then((stop) => stop());
+    };
+  });
+  return (
+    <Show when={progress()[1]}>
+      <div role="status" class={s.indexStatus}>
+        Updating search index · {progress()[0].toLocaleString()} / {progress()[1].toLocaleString()} sessions
+      </div>
+    </Show>
+  );
 }
 
 function App() {
-  const [workspaces, setWorkspaces] = useState<Workspace[]>([]);
-  const [selectedSession, setSelectedSession] = useState<{
-    workspaceId: string;
-    sessionId: string;
-  } | null>(null);
-  const [session, setSession] = useState<SessionDetail | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [view, setView] = useState<View>("dashboard");
-  // Starts true: the initial workspace load kicks off on mount.
-  const [refreshing, setRefreshing] = useState(true);
-  // Workspace whose dashboard the Workspace tab shows. Set by picking a
-  // workspace directly, or implicitly by the workspace of a selected session.
-  const [selectedWorkspaceId, setSelectedWorkspaceId] = useState<string | null>(
-    null,
-  );
+  const [workspaces, setWorkspaces] = createSignal<Workspace[]>([]);
+  const [selected, setSelected] = createSignal<{ workspaceId: string; sessionId: string } | null>(null);
+  const [workspaceId, setWorkspaceId] = createSignal<string | null>(null);
+  const [session, setSession] = createSignal<SessionDetail | null>(null);
+  const [loading, setLoading] = createSignal(false);
+  const [view, setView] = createSignal<View>("dashboard");
+  const [refreshing, setRefreshing] = createSignal(false);
+  const [workspaceError, setWorkspaceError] = createSignal("");
+  const [sessionError, setSessionError] = createSignal("");
+  const [revision, setRevision] = createSignal(0);
+  const workflows = createMemo(() => workflowIndex(workspaces()));
+  const workspace = createMemo(() => workspaces().find((group) => group.id === workspaceId()));
+  const listing = useLatestRequest();
+  const transcript = useLatestRequest();
 
-  const loadWorkspaces = useCallback(() => {
+  function load(refresh = false) {
+    if (!isDesktop()) return;
     setRefreshing(true);
-    return listWorkspaces()
-      .then(setWorkspaces)
-      .finally(() => setRefreshing(false));
-  }, []);
+    void listing.run(
+      () => listWorkspaces(refresh),
+      (groups) => {
+        setWorkspaces(groups);
+        setWorkspaceError("");
+        if (refresh) setRevision((n) => n + 1);
+      },
+      setWorkspaceError,
+      () => setRefreshing(false),
+    );
+  }
 
-  // Initial workspace load. `refreshing` already starts out true, so only the
-  // async completion updates state here.
-  useEffect(() => {
-    listWorkspaces()
-      .then(setWorkspaces)
-      .finally(() => setRefreshing(false));
-  }, []);
-
-  const openSession = (workspaceId: string, sessionId: string) => {
-    setSelectedSession({ workspaceId, sessionId });
-    setSelectedWorkspaceId(workspaceId);
+  function openSession(id: string, sessionId: string) {
+    setSelected({ workspaceId: id, sessionId });
+    setWorkspaceId(id);
     setView("session");
     setLoading(true);
-    getSessionDetail(workspaceId, sessionId).then((d) => {
-      setSession(d);
-      setLoading(false);
-    });
-  };
+    setSessionError("");
+    setSession(null);
+    void transcript.run(
+      () => getSessionDetail(id, sessionId),
+      setSession,
+      setSessionError,
+      () => setLoading(false),
+    );
+  }
 
-  // The workspace backing the Workspace tab: an explicitly selected workspace,
-  // else the one owning the selected session.
-  const activeWorkspaceId = selectedWorkspaceId ?? selectedSession?.workspaceId ?? null;
-  const activeWorkspace = activeWorkspaceId
-    ? workspaces.find((w) => w.id === activeWorkspaceId) ?? null
-    : null;
-
+  onSettled(() => load());
   return (
-    <div className="flex flex-col h-screen overflow-hidden">
+    <div class={s.window}>
       <UpdateBanner />
-      <div className="flex flex-1 overflow-hidden">
+      <div class={s.body}>
         <Sidebar
-          workspaces={workspaces}
-          selectedSession={selectedSession}
-          selectedWorkspaceId={activeWorkspaceId}
+          workspaces={workspaces()}
+          selectedSession={selected()}
+          selectedWorkspaceId={workspaceId()}
           onSelect={openSession}
-          onSelectWorkspace={(workspaceId) => {
-            setSelectedWorkspaceId(workspaceId);
+          onSelectWorkspace={(id) => {
+            setWorkspaceId(id);
             setView("workspace");
           }}
-          onRefresh={loadWorkspaces}
-          refreshing={refreshing}
+          onRefresh={() => load(true)}
+          refreshing={refreshing()}
         />
-      <main className="flex-1 flex flex-col overflow-hidden">
-        <Tabs view={view} onViewChange={setView} />
-        <div
-          className={clsx(
-            "flex-1",
-            // SessionView manages its own internal scroll regions (main
-            // transcript + the sub-agent side pane), each independently
-            // scrollable — letting this wrapper scroll too would just add a
-            // redundant/confusing second scrollbar around the same content.
-            view === "session" && session ? "overflow-hidden" : "overflow-y-auto",
-          )}
-        >
-          {view === "dashboard" ? (
-            <Dashboard />
-          ) : view === "search" ? (
-            <SearchView
-              onOpenSession={openSession}
-            />
-          ) : view === "analyze" ? (
-            <AnalyzeView />
-          ) : view === "settings" ? (
-            <SettingsView />
-          ) : view === "workspace" ? (
-            activeWorkspace ? (
-              <Dashboard
-                key={activeWorkspace.path}
-                workspacePath={activeWorkspace.path}
-                workspaceName={activeWorkspace.name}
-              />
-            ) : (
-              <div className="flex items-center justify-center h-full text-[var(--text-secondary)]">
-                <div className="text-center">
-                  <p className="text-2xl font-light mb-2">Workspace</p>
-                  <p className="text-sm">
-                    Select a workspace or a session from the sidebar to see its
-                    dashboard
-                  </p>
+        <main class={s.main}>
+          <Tabs view={view()} onViewChange={setView} />
+          <IndexProgress />
+          <Show when={workspaceError()}>
+            <p role="alert" class={ui.error}>
+              {workspaceError()}
+            </p>
+          </Show>
+          <div class={s.content({ transcript: view() === "session" && !!session() })}>
+            <Switch>
+              <Match when={view() === "dashboard"}>
+                <Dashboard revision={revision()} />
+              </Match>
+              <Match when={view() === "search"}>
+                <SearchView onOpenSession={openSession} />
+              </Match>
+              <Match when={view() === "analyze"}>
+                <AnalyzeView />
+              </Match>
+              <Match when={view() === "settings"}>
+                <SettingsView />
+              </Match>
+              <Match when={view() === "workspace"}>
+                <Show
+                  when={workspace()}
+                  fallback={<div class={ui.empty}>Select a workspace or session to see its dashboard</div>}
+                >
+                  {(active) => (
+                    <Dashboard
+                      revision={revision()}
+                      workspacePath={active().path}
+                      workspaceName={active().name}
+                    />
+                  )}
+                </Show>
+              </Match>
+              <Match when={loading()}>
+                <div class={ui.empty}>
+                  <LoaderCircle class={ui.spinner} size={16} /> Loading session…
                 </div>
-              </div>
-            )
-          ) : loading ? (
-            <div className="flex items-center justify-center h-full text-[var(--text-secondary)] gap-2">
-              <LoaderCircle size={16} className="animate-spin" />
-              Loading session...
-            </div>
-          ) : session ? (
-            <SessionView
-              key={session.sessionId}
-              session={session}
-              workflow={workflowContextFor(workspaces, session.sessionId)}
-              onOpenSession={openSession}
-            />
-          ) : (
-            <div className="flex items-center justify-center h-full text-[var(--text-secondary)]">
-              <div className="text-center">
-                <p className="text-2xl font-light mb-2">
-                  Kiro Sessions Inspector
+              </Match>
+              <Match when={sessionError()}>
+                <p role="alert" class={ui.error}>
+                  {sessionError()}
                 </p>
-                <p className="text-sm">
-                  Select a session from the sidebar to inspect
-                </p>
-              </div>
-            </div>
-          )}
-        </div>
-      </main>
+              </Match>
+              <Match when={session()} keyed>
+                {(detail) => (
+                  <SessionView
+                    session={detail}
+                    workflow={workflows().get(detail.sessionId)}
+                    onOpenSession={openSession}
+                  />
+                )}
+              </Match>
+              <Match when={true}>
+                <div class={ui.empty}>Select a session from the sidebar to inspect</div>
+              </Match>
+            </Switch>
+          </div>
+        </main>
       </div>
     </div>
   );

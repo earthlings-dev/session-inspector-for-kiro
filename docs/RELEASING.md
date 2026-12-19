@@ -16,9 +16,7 @@ Before triggering a release:
 1. Update the version in `package.json`, `src-tauri/Cargo.toml`, and
    `src-tauri/tauri.conf.json`, and keep the corresponding lockfiles in sync.
 2. Run the lint, frontend build, and Rust tests listed in the README.
-3. Regenerate dependency attributions with `pnpm third-party-licenses`.
-   This requires `cargo install cargo-about --locked`. Review and commit any
-   changes to `THIRD-PARTY-LICENSES`.
+3. Regenerate dependency attributions with `bun run third-party-licenses`. The generator uses the `cargo-about` executable built with the `cli` feature. Review and commit any changes to `THIRD-PARTY-LICENSES`.
 4. Confirm the repository's Actions permissions allow release uploads and
    the updater signing secrets described below are configured.
 
@@ -41,9 +39,7 @@ an update from the previous version on each supported platform.
 
 ### Stable download links
 
-Once all four builds succeed, the workflow runs
-[`scripts/publish_download_aliases.py`](../scripts/publish_download_aliases.py)
-to publish six version-independent aliases for the original installers:
+Once all four builds succeed, the workflow runs [the Rust release tool](../scripts/src/aliases.rs) to publish six version-independent aliases for the original installers.
 
 - `Kiro-Sessions-Inspector-macOS-Apple-Silicon.dmg`
 - `Kiro-Sessions-Inspector-macOS-Intel.dmg`
@@ -61,11 +57,10 @@ To add or repair aliases for an existing release, authenticate GitHub CLI with
 release-write access and run:
 
 ```bash
-python3 scripts/publish_download_aliases.py \
-  --repo kirodotdev-labs/session-inspector-for-kiro --tag app-v0.2.0
+cargo run -p scripts -- publish-download-aliases --repo kirodotdev-labs/session-inspector-for-kiro --tag app-v0.2.0
 ```
 
-Run its offline checks with `python3 scripts/test_publish_download_aliases.py`.
+Run its offline checks with `cargo test -p scripts`. Omitting `--repo` selects `GITHUB_REPOSITORY`, and omitting `--tag` selects `app-v<version>` from `src-tauri/tauri.conf.json`.
 
 ## Updater signing
 
@@ -86,7 +81,7 @@ repository. Release builds receive it through repository Actions secrets:
 For an initial setup in a separate fork, generate a new keypair with:
 
 ```bash
-pnpm tauri signer generate -w ~/.kiro-updater.key
+bun run tauri signer generate -w "$HOME/.kiro-updater.key"
 ```
 
 Set `plugins.updater.pubkey` to the new public key. Do not replace an existing

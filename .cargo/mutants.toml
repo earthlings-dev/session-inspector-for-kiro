@@ -1,0 +1,2 @@
+# Keep installed dependencies and build output out of temporary workspaces.
+gitignore = true

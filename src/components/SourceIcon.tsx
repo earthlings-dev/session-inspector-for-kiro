@@ -1,32 +1,24 @@
-import { Terminal, MonitorDot, GitMerge, MessagesSquare } from "lucide-react";
+import { Terminal, MonitorDot, GitMerge, MessagesSquare } from "@lucide/solid";
+import { useApplication } from "../lib/application";
 import type { Source } from "../lib/source";
-import { SOURCE_TEXT_CLASS } from "../lib/source";
-import { useSettings } from "../lib/useSettings";
+import { sourceText } from "../styles/base.css.ts";
 
-interface Props {
-  source: Source;
-  size?: number;
-  className?: string;
-}
-
-/**
- * Icon for a session source, matching the macOS app's SF Symbol choices.
- *
- * When non-unified sessions are hidden, "unified" is the only source in
- * play and no longer needs to visually signal "merged IDE+CLI format" —
- * at that point it just represents "a session", so we swap the merge
- * glyph for a conversation icon that reads closer to that concept.
- */
-export function SourceIcon({ source, size = 14, className }: Props) {
-  const { showNonUnified } = useSettings();
-  const cls = className ?? `${SOURCE_TEXT_CLASS[source]} shrink-0`;
-  if (source === "cli") return <Terminal size={size} className={cls} />;
-  if (source === "unified") {
-    return showNonUnified ? (
-      <GitMerge size={size} className={cls} />
-    ) : (
-      <MessagesSquare size={size} className={cls} />
-    );
-  }
-  return <MonitorDot size={size} className={cls} />;
+export function SourceIcon(props: { source: Source; size?: number }) {
+  const { settings } = useApplication();
+  const icon = () =>
+    props.source === "cli"
+      ? Terminal
+      : props.source === "ide"
+        ? MonitorDot
+        : settings.showNonUnified()
+          ? GitMerge
+          : MessagesSquare;
+  return (
+    <>
+      {(() => {
+        const Icon = icon();
+        return <Icon size={props.size ?? 14} class={sourceText[props.source]} />;
+      })()}
+    </>
+  );
 }

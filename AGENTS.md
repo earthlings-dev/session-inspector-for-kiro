@@ -4,8 +4,8 @@ Instructions for coding agents (and humans) working in this repository.
 
 ## Project
 
-Kiro Sessions Inspector is a Tauri 2 desktop app: a React 19 + TypeScript +
-Vite + Tailwind frontend in `src/`, and a Rust backend in `src-tauri/`
+Kiro Sessions Inspector is a Tauri 2 desktop app: a Solid + TypeScript +
+Bun + vanilla-extract frontend in `src/`, and a Rust backend in `src-tauri/`
 (session discovery and parsing, full-text search, MCP, Kiro CLI analysis).
 There is no server; the app reads local Kiro session files.
 
@@ -15,26 +15,26 @@ Run from the repo root unless noted.
 
 | Task | Command |
 |---|---|
-| Install JS deps | `pnpm install --frozen-lockfile` |
-| Frontend build (typecheck + bundle) | `pnpm build` |
-| Lint | `pnpm lint` |
-| Rust tests | `cd src-tauri && cargo test --locked` (run `pnpm build` first: the Rust crate embeds `dist/`) |
-| Script tests | `python3 -m unittest discover -s scripts -p 'test_*.py'` |
-| Dev app | `pnpm tauri dev` (needs a desktop; not available to agents) |
+| Install JS dependencies with approval | `bun install` |
+| Frontend build (typecheck + bundle) | `bun run build` |
+| Frontend type check | `bun check` |
+| Lint | `bun lint` (requires Bun with the built-in linter) |
+| Rust tests | Run `bun run build` first because the Rust crate embeds `dist/`, then run `cargo test --workspace` |
+| Script tests | `cargo test -p scripts` (included in the workspace tests) |
+| Frontend tests | `bun test` |
+| Dev app | `bun run tauri dev` (requires a desktop and is unavailable to agents) |
 
-Set `CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0` to halve `target/`
-size when disk is tight.
+The root `Cargo.toml` owns the workspace lint rules for `src-tauri/`. Run `just fmt` from the root to apply `rustfmt.toml` with nightly Rust.
 
-Before proposing a change, run build, the Rust tests and the script tests.
-Lint currently reports existing `react-hooks` errors on `main`. Don't add new
-lint errors; don't fix unrelated ones in the same change.
+Set `CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0` to reduce the size of `src-tauri/target/` when disk is tight.
+
+Before proposing a change, run the frontend build, the Rust tests, and the script tests. Avoid introducing new lint errors or fixing unrelated ones.
 
 ## Conventions
 
 - Keep changes focused on the issue. No drive-by reformatting or renames.
 - Match the surrounding style. TypeScript is strict; avoid `any`.
-- Add or update Rust unit tests next to the code you change (`#[cfg(test)]`
-  modules, as in `src-tauri/src/search/` and `src-tauri/src/sessions/util.rs`).
+- Add or update Rust unit tests next to the code you change in `#[cfg(test)]` modules, as in `src-tauri/src/backend/search/` and `src-tauri/src/backend/sessions/util.rs`.
 - Session format details are in the code and its tests. Don't guess file
   formats; read the existing parsers first.
 - Commit messages: imperative mood, short summary line, and `Fixes #N` when
@@ -49,9 +49,7 @@ Changes to these paths are rejected by the factory and need maintainer review:
   updater, bundle identity)
 - `scripts/**` (release and publishing)
 - `LICENSE`, `NOTICE`, `THIRD-PARTY-LICENSES`
-- Dependency manifests and lockfiles (`package.json`, `pnpm-lock.yaml`,
-  `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock`), unless the issue is labelled
-  `factory:deps-allowed`
+- Dependency manifests and lockfiles (`package.json`, `bun.lock`, `Cargo.toml`, `Cargo.lock`, and `src-tauri/Cargo.toml`), unless the issue is labeled `factory:deps-allowed`
 
 ## Security
 

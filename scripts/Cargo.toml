@@ -1,0 +1,18 @@
+[package]
+name = "scripts"
+description = "Release tools for Kiro Sessions Inspector"
+version = "0.3.0"
+edition = "2024"
+rust-version = "1.100"
+license = "Apache-2.0"
+repository = "https://github.com/kirodotdev-labs/session-inspector-for-kiro"
+keywords = ["kiro", "tauri", "release"]
+categories = ["development-tools"]
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+serde_json.workspace = true
+tempfile = "3.27"

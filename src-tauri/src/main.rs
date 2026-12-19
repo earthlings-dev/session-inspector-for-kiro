@@ -1,56 +1,82 @@
-// Prevents additional console window on Windows in release, DO NOT REMOVE!!
+//! Dispatch headless commands before starting the desktop runtime.
+
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-fn main() {
-  // Headless subcommands share the same binary so the MCP server we hand to
-  // kiro-cli is literally this app. They must run *before* Tauri boots.
-  let mut args = std::env::args().skip(1);
+use std::env;
+use std::process::ExitCode;
+
+/// The first positional window can be overridden by an explicit option.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct AnalysisArgs {
+  /// Requested period, if the caller supplied one.
+  window:   Option<String>,
+  /// Path to the Kiro executable selected for this run.
+  cli_path: Option<String>,
+}
+
+impl FromIterator<String> for AnalysisArgs {
+  fn from_iter<T: IntoIterator<Item = String>>(arguments: T) -> Self {
+    let mut options = Self::default();
+    let mut rest = arguments.into_iter().peekable();
+    while let Some(arg) = rest.next() {
+      match arg.as_str() {
+        "--window" if rest.peek().is_some() => options.window = rest.next(),
+        "--kiro-cli-path" if rest.peek().is_some() => options.cli_path = rest.next(),
+        _ if options.window.is_none() => options.window = Some(arg),
+        _ => {}
+      }
+    }
+    options
+  }
+}
+
+/// Share one executable between the MCP server, analysis commands, and desktop app.
+fn main() -> ExitCode {
+  let mut args = env::args().skip(1);
   match args.next().as_deref() {
-    // Stdio MCP server spawned by kiro-cli during an analysis run.
     Some("mcp-server") => {
       app_lib::run_mcp_server();
-      return;
+      ExitCode::SUCCESS
     }
-    // Print the optimized overview JSON for a window (debug/inspection aid).
     Some("stats") => {
-      let window = args.next(); // e.g. "--window" then value, or just the value
-      let win = if window.as_deref() == Some("--window") {
+      let first = args.next();
+      let window = if first.as_deref() == Some("--window") {
         args.next()
       } else {
-        window
+        first
       };
-      app_lib::print_stats(win.as_deref().unwrap_or("week"));
-      return;
+      app_lib::print_stats(window.as_deref().unwrap_or("week"))
     }
-    // Run a full headless analysis (spawns kiro-cli) and print the report.
-    // Accepts an optional window (positional or `--window <value>`) and an
-    // optional `--kiro-cli-path <path>` override for the kiro-cli binary.
     Some("analyze") => {
-      let mut win: Option<String> = None;
-      let mut cli_path: Option<String> = None;
-      let mut rest: Vec<String> = args.collect();
-      let mut i = 0;
-      while i < rest.len() {
-        match rest[i].as_str() {
-          "--window" if i + 1 < rest.len() => {
-            win = Some(rest.remove(i + 1));
-            rest.remove(i);
-          }
-          "--kiro-cli-path" if i + 1 < rest.len() => {
-            cli_path = Some(rest.remove(i + 1));
-            rest.remove(i);
-          }
-          _ => i += 1,
-        }
-      }
-      if win.is_none() {
-        win = rest.into_iter().next();
-      }
-      app_lib::run_analysis_cli(win.as_deref().unwrap_or("week"), cli_path.as_deref());
-      return;
+      let options: AnalysisArgs = args.collect();
+      app_lib::run_analysis_cli(options.window.as_deref().unwrap_or("week"), options.cli_path.as_deref())
     }
-    _ => {}
+    _ => app_lib::run(),
   }
+}
 
-  app_lib::run();
+#[cfg(test)]
+mod tests {
+  use super::AnalysisArgs;
+
+  #[test]
+  fn analyze_preserves_complete_options_and_uses_only_the_first_positional_window() -> Result<(), String> {
+    for (arguments, window, path) in [
+      ([].as_slice(), None, None),
+      (&["day", "month"], Some("day"), None),
+      (&["day", "--window", "month", "--window"], Some("month"), None),
+      (&["--kiro-cli-path", "my cli", "7d", "--kiro-cli-path"], Some("7d"), Some("my cli")),
+      (&["--window", "1d", "--kiro-cli-path", "kiro"], Some("1d"), Some("kiro")),
+    ] {
+      let options: AnalysisArgs = arguments.iter().copied().map(str::to_owned).collect();
+      let expected = AnalysisArgs {
+        window:   window.map(str::to_owned),
+        cli_path: path.map(str::to_owned),
+      };
+      if options != expected {
+        return Err(format!("{arguments:?} produced {options:?}, expected {expected:?}"));
+      }
+    }
+    Ok(())
+  }
 }

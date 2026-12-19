@@ -1,20 +1,14 @@
-import { useMemo, useState } from "react";
-import { ChevronRight, FolderOpen, RefreshCw, Workflow } from "lucide-react";
-import { clsx } from "clsx";
+import { createMemo, createSignal, For, Show } from "solid-js";
+import { ChevronRight, FolderOpen, RefreshCw, Workflow } from "@lucide/solid";
 import type { WorkflowNode, WorkflowRun, Workspace } from "../App";
-import type { Source } from "../lib/source";
-import { ALL_SOURCES, SOURCE_LABELS, SOURCE_SELECTED_CLASS } from "../lib/source";
+import { ALL_SOURCES, SOURCE_LABELS, type Source } from "../lib/source";
 import { SourceIcon } from "./SourceIcon";
 import { WorkflowStatusIcon } from "./WorkflowStatusIcon";
-import { useSettings } from "../lib/useSettings";
-import { formatDuration } from "../lib/format";
-import {
-  isCompleted,
-  leafNodes,
-  nodeDuration,
-  runSessionIds,
-  statusLabel,
-} from "../lib/workflow";
+import { useApplication } from "../lib/application";
+import * as s from "../styles/sidebar.css.ts";
+import * as ui from "../styles/base.css.ts";
+import { formatCount, formatDuration } from "../lib/format";
+import { isCompleted, leafNodes, nodeDuration, runSessionIds, statusLabel } from "../lib/workflow";
 
 interface Props {
   workspaces: Workspace[];
@@ -44,6 +38,7 @@ interface SidebarSession {
  * that has sessions in it. */
 interface MergedWorkspace {
   key: string;
+  latest: number;
   path: string;
   name: string;
   /** Every underlying per-source workspace id folded into this group —
@@ -66,23 +61,20 @@ function mergeWorkspaces(workspaces: Workspace[]): MergedWorkspace[] {
     const key = ws.path || ws.name;
     let merged = byPath.get(key);
     if (!merged) {
-      merged = { key, path: ws.path, name: ws.name, ids: [], sessions: [], workflows: [] };
+      merged = { key, latest: 0, path: ws.path, name: ws.name, ids: [], sessions: [], workflows: [] };
       byPath.set(key, merged);
     }
     merged.ids.push(ws.id);
     for (const s of ws.sessions) {
+      merged.latest = Math.max(merged.latest, s.date);
       merged.sessions.push({ ...s, workspaceId: ws.id });
     }
     for (const run of ws.workflows ?? []) {
+      merged.latest = Math.max(merged.latest, run.lastActivityAt);
       merged.workflows.push({ run, workspaceId: ws.id });
     }
   }
-  const latest = (ws: MergedWorkspace) =>
-    Math.max(
-      ws.sessions.reduce((max, s) => Math.max(max, s.date), 0),
-      ws.workflows.reduce((max, w) => Math.max(max, w.run.lastActivityAt), 0),
-    );
-  return Array.from(byPath.values()).sort((a, b) => latest(b) - latest(a));
+  return Array.from(byPath.values()).sort((a, b) => b.latest - a.latest);
 }
 
 type WorkspaceRow =
@@ -118,372 +110,262 @@ function workspaceRows(ws: MergedWorkspace): WorkspaceRow[] {
   return rows.sort((a, b) => b.date - a.date);
 }
 
-function WorkflowRunRow({
-  run,
-  workspaceId,
-  selectedSessionId,
-  open,
-  onToggle,
-  onSelect,
-}: {
-  run: WorkflowRun;
+interface WorkflowProps {
   workspaceId: string;
-  selectedSessionId: string | null;
-  /** Explicit open state; undefined = open while a step is selected. */
-  open: boolean | undefined;
-  onToggle: (open: boolean) => void;
-  onSelect: (workspaceId: string, sessionId: string) => void;
-}) {
-  const leaves = leafNodes(run.steps);
-  const done = leaves.filter((n) => isCompleted(n.status)).length;
-  const isOpen =
-    open ?? (selectedSessionId != null && runSessionIds(run).has(selectedSessionId));
-  const status = statusLabel(run.status);
+  selected: string | undefined;
+  onSelect: Props["onSelect"];
+}
+
+function Steps(props: WorkflowProps & { nodes: WorkflowNode[] }) {
   return (
-    <div>
-      <button
-        onClick={() => onToggle(!isOpen)}
-        title={`Workflow run${status ? ` · ${status}` : ""} · ${done}/${leaves.length} steps completed`}
-        className="w-full flex items-center gap-2 px-2 py-1.5 rounded-md text-left text-xs transition-colors hover:bg-[var(--bg-tertiary)] text-[var(--text-secondary)]"
-      >
-        <ChevronRight
-          size={12}
-          className={clsx("shrink-0 transition-transform", isOpen && "rotate-90")}
-        />
-        <Workflow size={12} className="shrink-0 text-violet-400" />
-        <span className="truncate flex-1 text-[var(--text-primary)]">{run.name}</span>
-        <span className="shrink-0 tabular-nums text-[10px]">
-          {done}/{leaves.length}
-        </span>
-        <WorkflowStatusIcon status={run.status} />
-      </button>
-      {isOpen && (
-        <div className="ml-3 pl-2 border-l border-[var(--border)] space-y-px mt-0.5">
-          {run.steps.map((n, i) => (
-            <WorkflowStepRow
-              key={`${n.nodeId}:${i}`}
-              node={n}
-              workspaceId={workspaceId}
-              selectedSessionId={selectedSessionId}
-              onSelect={onSelect}
-            />
-          ))}
-        </div>
-      )}
+    <div class={s.tree}>
+      <For each={props.nodes}>
+        {(node) => {
+          const duration = nodeDuration(node);
+          const detail = [node.modelId, node.agentName].filter(Boolean).join(" · ");
+          return (
+            <>
+              <button
+                disabled={!node.sessionId}
+                title={statusLabel(node.status) || "Workflow step"}
+                class={node.sessionId && node.sessionId === props.selected ? s.selected.unified : s.item}
+                onClick={() => {
+                  if (node.sessionId) props.onSelect(props.workspaceId, node.sessionId);
+                }}
+              >
+                <WorkflowStatusIcon status={node.status} />
+                <span class={s.label}>
+                  {node.nodeId || "step"} {node.type !== "step" && <small>{node.type}</small>}
+                  {detail && <span class={s.step}>{detail}</span>}
+                </span>
+                {duration !== null && <span class={s.number}>{formatDuration(duration)}</span>}
+              </button>
+              {node.children.length > 0 && (
+                <Steps
+                  nodes={node.children}
+                  workspaceId={props.workspaceId}
+                  selected={props.selected}
+                  onSelect={props.onSelect}
+                />
+              )}
+            </>
+          );
+        }}
+      </For>
     </div>
   );
 }
 
-function WorkflowStepRow({
-  node,
-  workspaceId,
-  selectedSessionId,
-  onSelect,
-}: {
-  node: WorkflowNode;
-  workspaceId: string;
-  selectedSessionId: string | null;
-  onSelect: (workspaceId: string, sessionId: string) => void;
-}) {
-  const sessionId = node.sessionId;
-  const selected = sessionId != null && sessionId === selectedSessionId;
-  const duration = nodeDuration(node);
-  const detail = [node.modelId, node.agentName].filter(Boolean).join(" · ");
-  const status = statusLabel(node.status);
+function WorkflowRow(
+  props: WorkflowProps & { run: WorkflowRun; open: boolean | undefined; toggle: (open: boolean) => void },
+) {
+  const leaves = leafNodes(props.run.steps);
+  const completed = leaves.filter((leaf) => isCompleted(leaf.status)).length;
+  const ids = runSessionIds(props.run);
+  const expanded = () => props.open ?? (!!props.selected && ids.has(props.selected));
   return (
     <>
       <button
-        disabled={!sessionId}
-        onClick={() => sessionId && onSelect(workspaceId, sessionId)}
-        title={sessionId ? `Workflow step${status ? ` · ${status}` : ""}` : status || undefined}
-        className={clsx(
-          "w-full flex items-start gap-2 px-2 py-1 rounded-md text-left text-xs transition-colors",
-          selected
-            ? SOURCE_SELECTED_CLASS.unified
-            : sessionId
-              ? "hover:bg-[var(--bg-tertiary)] text-[var(--text-secondary)]"
-              : "text-[var(--text-secondary)] opacity-60 cursor-default",
-        )}
+        class={s.item}
+        aria-expanded={expanded() ? "true" : "false"}
+        onClick={() => props.toggle(!expanded())}
+        title={`Workflow run · ${statusLabel(props.run.status)} · ${completed}/${leaves.length} steps completed`}
       >
-        <WorkflowStatusIcon status={node.status} className="mt-0.5" />
-        <span className="flex-1 min-w-0">
-          <span className="flex items-center gap-1.5">
-            <span className="truncate">{node.nodeId || "step"}</span>
-            {node.type !== "step" && (
-              <span className="shrink-0 px-1 rounded bg-[var(--bg-tertiary)] text-[9px] uppercase tracking-wide">
-                {node.type}
-              </span>
-            )}
-            {duration != null && (
-              <span className="ml-auto shrink-0 tabular-nums text-[10px]">
-                {formatDuration(duration)}
-              </span>
-            )}
-          </span>
-          {detail && <span className="block truncate text-[10px] opacity-70">{detail}</span>}
+        <ChevronRight size={12} class={s.disclosure({ open: expanded() })} />
+        <Workflow size={12} class={ui.sourceText.unified} />
+        <span class={s.label}>{props.run.name}</span>
+        <span class={s.number}>
+          {completed}/{leaves.length}
         </span>
+        <WorkflowStatusIcon status={props.run.status} />
       </button>
-      {node.children.length > 0 && (
-        <div className="ml-3 pl-2 border-l border-[var(--border)] space-y-px">
-          {node.children.map((c, i) => (
-            <WorkflowStepRow
-              key={`${c.nodeId}:${i}`}
-              node={c}
-              workspaceId={workspaceId}
-              selectedSessionId={selectedSessionId}
-              onSelect={onSelect}
-            />
-          ))}
-        </div>
-      )}
+      <Show when={expanded()}>
+        <Steps
+          nodes={props.run.steps}
+          workspaceId={props.workspaceId}
+          selected={props.selected}
+          onSelect={props.onSelect}
+        />
+      </Show>
     </>
   );
 }
 
-export function Sidebar({
-  workspaces,
-  selectedSession,
-  selectedWorkspaceId,
-  onSelect,
-  onSelectWorkspace,
-  onRefresh,
-  refreshing,
-}: Props) {
-  const [expanded, setExpanded] = useState<Set<string>>(new Set());
-  const [sourceFilter, setSourceFilter] = useState<SourceFilter>("all");
-  // Explicit open/closed choice per workflow run; runs without one are open
-  // only while one of their steps is the selected session.
-  const [runOpen, setRunOpen] = useState<Map<string, boolean>>(new Map());
-  const { showNonUnified } = useSettings();
-
-  const toggle = (key: string) => {
-    setExpanded((prev) => {
-      const next = new Set(prev);
-      if (next.has(key)) next.delete(key);
-      else next.add(key);
+export function Sidebar(props: Props) {
+  const { settings } = useApplication();
+  const [expanded, setExpanded] = createSignal(new Set<string>());
+  const [filter, setFilter] = createSignal<SourceFilter>("all");
+  const [runs, setRuns] = createSignal(new Map<string, boolean>());
+  const counts = createMemo(() => {
+    const totals = { ide: 0, cli: 0, unified: 0 };
+    for (const group of props.workspaces) totals[group.source] += group.sessionCount;
+    return totals;
+  });
+  const groups = createMemo(() =>
+    mergeWorkspaces(
+      settings.showNonUnified()
+        ? props.workspaces
+        : props.workspaces.filter((group) => group.source === "unified"),
+    ),
+  );
+  const visible = createMemo(() => {
+    const source = filter();
+    if (!settings.showNonUnified() || source === "all") return groups();
+    return groups()
+      .map((group) => ({
+        ...group,
+        sessions: group.sessions.filter((session) => session.source === source),
+        workflows: source === "unified" ? group.workflows : [],
+      }))
+      .filter((group) => group.sessions.length || group.workflows.length);
+  });
+  function toggle(key: string) {
+    setExpanded((previous) => {
+      const next = new Set(previous);
+      if (!next.delete(key)) next.add(key);
       return next;
     });
-  };
-
-  const counts = useMemo(() => {
-    const totals: Record<Source, { workspaces: number; sessions: number }> = {
-      ide: { workspaces: 0, sessions: 0 },
-      cli: { workspaces: 0, sessions: 0 },
-      unified: { workspaces: 0, sessions: 0 },
-    };
-    for (const ws of workspaces) {
-      totals[ws.source].workspaces += 1;
-      totals[ws.source].sessions += ws.sessionCount;
-    }
-    return totals;
-  }, [workspaces]);
-
-  // Setting overrides the source tabs: only Unified sessions are shown.
-  const settingScopedWorkspaces = useMemo(() => {
-    if (!showNonUnified) return workspaces.filter((w) => w.source === "unified");
-    return workspaces;
-  }, [workspaces, showNonUnified]);
-
-  // Merge across sources first (one entry per real workspace path), then
-  // apply the source filter to each group's *sessions* — a workspace with
-  // sessions from more than one source should stay visible (showing just
-  // that source's sessions) rather than disappearing entirely when filtered.
-  const mergedWorkspaces = useMemo(
-    () => mergeWorkspaces(settingScopedWorkspaces),
-    [settingScopedWorkspaces],
-  );
-
-  const visibleWorkspaces = useMemo(() => {
-    if (!showNonUnified || sourceFilter === "all") return mergedWorkspaces;
-    return mergedWorkspaces
-      .map((ws) => ({
-        ...ws,
-        sessions: ws.sessions.filter((s) => s.source === sourceFilter),
-        workflows: sourceFilter === "unified" ? ws.workflows : [],
-      }))
-      .filter((ws) => ws.sessions.length > 0 || ws.workflows.length > 0);
-  }, [mergedWorkspaces, sourceFilter, showNonUnified]);
-
-  const totalWorkspaces = visibleWorkspaces.length;
-  const totalSessions = visibleWorkspaces.reduce(
-    (sum, w) => sum + w.sessions.length,
-    0,
-  );
+  }
 
   return (
-    <aside className="w-80 h-full border-r border-[var(--border)] bg-[var(--bg-secondary)] flex flex-col">
-      <div className="p-4 border-b border-[var(--border)]">
-        <div className="flex items-center justify-between">
-          <h1 className="text-sm font-semibold tracking-wide uppercase text-[var(--accent)]">
-            Sessions Inspector
-          </h1>
-          {onRefresh && (
-            <button
-              onClick={onRefresh}
-              disabled={refreshing}
-              title="Refresh sessions"
-              aria-label="Refresh sessions"
-              className="p-1 rounded-md text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-tertiary)] transition-colors disabled:opacity-50"
-            >
-              <RefreshCw
-                size={13}
-                className={clsx(refreshing && "animate-spin")}
-              />
-            </button>
-          )}
+    <aside class={s.sidebar}>
+      <header class={s.header}>
+        <div class={ui.sectionHeader}>
+          <h1 class={s.title}>Sessions Inspector</h1>
+          <button
+            class={ui.action({ intent: "subtle" })}
+            title="Refresh sessions"
+            aria-label="Refresh sessions"
+            disabled={props.refreshing}
+            onClick={() => props.onRefresh?.()}
+          >
+            <RefreshCw size={13} class={props.refreshing ? ui.spinner : ""} />
+          </button>
         </div>
-        <p className="text-xs text-[var(--text-secondary)] mt-1">
-          {totalWorkspaces} workspaces • {totalSessions} sessions
+        <p class={s.counts}>
+          {formatCount(visible().length, "workspace")} ·{" "}
+          {formatCount(
+            visible().reduce((sum, group) => sum + group.sessions.length, 0),
+            "session",
+          )}
         </p>
-        {showNonUnified && (
-          <div className="flex items-center gap-2 mt-2 text-[10px] text-[var(--text-secondary)]">
-            <span className="flex items-center gap-1">
-              <SourceIcon source="ide" size={10} /> {SOURCE_LABELS.ide}{" "}
-              {counts.ide.sessions}
-            </span>
-            <span className="flex items-center gap-1">
-              <SourceIcon source="cli" size={10} /> {SOURCE_LABELS.cli}{" "}
-              {counts.cli.sessions}
-            </span>
-            <span className="flex items-center gap-1">
-              <SourceIcon source="unified" size={10} /> {SOURCE_LABELS.unified}{" "}
-              {counts.unified.sessions}
-            </span>
+        <Show when={settings.showNonUnified()}>
+          <div class={s.counts}>
+            {ALL_SOURCES.map((source) => (
+              <span>
+                <SourceIcon source={source} size={10} /> {SOURCE_LABELS[source]} {counts()[source]}
+              </span>
+            ))}
           </div>
-        )}
-      </div>
-
-      {showNonUnified && (
-        <div className="flex gap-1 p-2 border-b border-[var(--border)] bg-[var(--bg-primary)]/20">
-          {(["all", ...ALL_SOURCES] as SourceFilter[]).map((f) => (
-            <button
-              key={f}
-              onClick={() => setSourceFilter(f)}
-              className={clsx(
-                "flex-1 px-2 py-1 text-[11px] rounded transition-colors flex items-center justify-center gap-1",
-                sourceFilter === f
-                  ? "bg-[var(--bg-tertiary)] text-[var(--text-primary)]"
-                  : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]",
+        </Show>
+      </header>
+      <Show when={settings.showNonUnified()}>
+        <div class={s.filters}>
+          {(["all", ...ALL_SOURCES] as const).map((source) => (
+            <button class={ui.option({ active: source === filter() })} onClick={() => setFilter(source)}>
+              {source === "all" ? (
+                "All"
+              ) : (
+                <>
+                  <SourceIcon source={source} size={10} />
+                  {SOURCE_LABELS[source]}
+                </>
               )}
-            >
-              {f !== "all" && <SourceIcon source={f} size={10} />}
-              {f === "all" ? "All" : SOURCE_LABELS[f]}
             </button>
           ))}
         </div>
-      )}
-
-      <div className="flex-1 overflow-y-auto p-2 space-y-0.5">
-        {visibleWorkspaces.map((ws) => {
-          // Distinct sources present in this workspace, shown as a small
-          // icon strip on the workspace row. Redundant (and suppressed)
-          // when non-unified sessions are hidden, since only unified is
-          // ever in play at that point.
-          const sourcesPresent = showNonUnified
-            ? ALL_SOURCES.filter((s) => ws.sessions.some((sess) => sess.source === s))
-            : [];
-          const isSelected = ws.ids.includes(selectedWorkspaceId ?? "");
-          return (
-            <div key={ws.key}>
-              <div
-                className={clsx(
-                  "w-full flex items-center gap-1.5 px-2 py-1.5 rounded-md text-sm transition-colors",
-                  isSelected
-                    ? "bg-[var(--bg-tertiary)]"
-                    : "hover:bg-[var(--bg-tertiary)]",
-                )}
-              >
-                <button
-                  onClick={() => toggle(ws.key)}
-                  aria-label="Toggle sessions"
-                  className="shrink-0 text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-colors"
-                >
-                  <ChevronRight
-                    size={14}
-                    className={clsx(
-                      "transition-transform",
-                      expanded.has(ws.key) && "rotate-90",
-                    )}
-                  />
-                </button>
-                <button
-                  onClick={() => onSelectWorkspace(ws.ids[0])}
-                  title="Show workspace dashboard"
-                  className="flex items-center gap-2 flex-1 min-w-0 text-left"
-                >
-                  <FolderOpen
-                    size={14}
-                    className="text-[var(--text-secondary)] shrink-0"
-                  />
-                  <span className="truncate flex-1">{ws.name}</span>
-                  {sourcesPresent.length > 0 && (
-                    <span className="flex items-center gap-0.5 shrink-0">
-                      {sourcesPresent.map((s) => (
-                        <SourceIcon key={s} source={s} size={10} />
-                      ))}
-                    </span>
-                  )}
-                  <span className="text-xs text-[var(--text-secondary)] tabular-nums">
-                    {ws.sessions.length}
-                  </span>
-                </button>
-              </div>
-              {expanded.has(ws.key) && (
-                <div className="ml-5 pl-2 border-l border-[var(--border)] space-y-0.5 mt-0.5">
-                  {workspaceRows(ws).map((row) =>
-                    row.kind === "workflow" ? (
-                      <WorkflowRunRow
-                        key={`wf:${row.workspaceId}:${row.run.id}`}
-                        run={row.run}
-                        workspaceId={row.workspaceId}
-                        selectedSessionId={selectedSession?.sessionId ?? null}
-                        open={runOpen.get(row.run.id)}
-                        onToggle={(open) =>
-                          setRunOpen((prev) => new Map(prev).set(row.run.id, open))
-                        }
-                        onSelect={onSelect}
-                      />
-                    ) : (
-                      <button
-                        key={`${row.session.workspaceId}:${row.session.id}`}
-                        onClick={() => onSelect(row.session.workspaceId, row.session.id)}
-                        title={`${SOURCE_LABELS[row.session.source]} session`}
-                        className={clsx(
-                          "w-full flex items-center gap-2 px-2 py-1.5 rounded-md text-left text-xs transition-colors",
-                          selectedSession?.sessionId === row.session.id
-                            ? SOURCE_SELECTED_CLASS[row.session.source]
-                            : "hover:bg-[var(--bg-tertiary)] text-[var(--text-secondary)]",
-                        )}
-                      >
-                        <SourceIcon source={row.session.source} size={12} />
-                        <span className="truncate flex-1">
-                          {row.session.title || "Untitled session"}
-                        </span>
-                        {row.launchedWorkflow && (
-                          <span title="Launched a workflow run" className="shrink-0">
-                            <Workflow size={11} className="text-violet-400" />
-                          </span>
-                        )}
-                      </button>
-                    ),
-                  )}
-                </div>
-              )}
+      </Show>
+      <div class={s.list}>
+        <For
+          each={visible()}
+          fallback={
+            <div class={ui.empty}>
+              {props.refreshing ? "Loading sessions…" : "No workspaces for this filter."}
             </div>
-          );
-        })}
-        {visibleWorkspaces.length === 0 && (
-          <div className="text-xs text-[var(--text-secondary)] px-3 py-6 text-center flex flex-col items-center gap-2">
-            {refreshing ? (
+          }
+        >
+          {(group) => {
+            const isOpen = createMemo(() => expanded().has(group.key));
+            const sources = ALL_SOURCES.filter((source) =>
+              group.sessions.some((item) => item.source === source),
+            );
+            const rows = createMemo(() => (isOpen() ? workspaceRows(group) : []));
+            return (
               <>
-                <RefreshCw size={14} className="animate-spin" />
-                Loading sessions...
+                <div class={s.project({ selected: group.ids.includes(props.selectedWorkspaceId ?? "") })}>
+                  <button
+                    aria-label="Toggle sessions"
+                    aria-expanded={isOpen() ? "true" : "false"}
+                    onClick={() => toggle(group.key)}
+                  >
+                    <ChevronRight size={14} class={s.disclosure({ open: isOpen() })} />
+                  </button>
+                  <button
+                    class={s.projectLink}
+                    title="Show workspace dashboard"
+                    onClick={() => {
+                      const id = group.ids[0];
+                      if (id) props.onSelectWorkspace(id);
+                    }}
+                  >
+                    <FolderOpen size={14} />
+                    <span class={s.label}>{group.name}</span>
+                    {settings.showNonUnified() && (
+                      <span class={s.sources}>
+                        {sources.map((source) => (
+                          <SourceIcon source={source} size={10} />
+                        ))}
+                      </span>
+                    )}
+                    <span class={s.number}>{group.sessions.length}</span>
+                  </button>
+                </div>
+                <Show when={isOpen()}>
+                  <div class={s.tree}>
+                    <For each={rows()}>
+                      {(entry) => {
+                        if (entry.kind === "workflow")
+                          return (
+                            <WorkflowRow
+                              run={entry.run}
+                              workspaceId={entry.workspaceId}
+                              selected={props.selectedSession?.sessionId}
+                              open={runs().get(entry.run.id)}
+                              toggle={(open) =>
+                                setRuns((previous) => new Map(previous).set(entry.run.id, open))
+                              }
+                              onSelect={props.onSelect}
+                            />
+                          );
+                        const { session } = entry;
+                        return (
+                          <button
+                            class={
+                              props.selectedSession?.sessionId === session.id &&
+                              props.selectedSession.workspaceId === session.workspaceId
+                                ? s.selected[session.source]
+                                : s.item
+                            }
+                            title={SOURCE_LABELS[session.source] + " session"}
+                            onClick={() => props.onSelect(session.workspaceId, session.id)}
+                          >
+                            <SourceIcon source={session.source} size={12} />
+                            <span class={s.label}>{session.title || "Untitled session"}</span>
+                            {entry.launchedWorkflow && (
+                              <span title="Launched a workflow run">
+                                <Workflow size={11} class={ui.sourceText.unified} />
+                              </span>
+                            )}
+                          </button>
+                        );
+                      }}
+                    </For>
+                  </div>
+                </Show>
               </>
-            ) : (
-              "No workspaces for this filter."
-            )}
-          </div>
-        )}
+            );
+          }}
+        </For>
       </div>
     </aside>
   );

@@ -4,38 +4,33 @@
   "version": "0.3.0",
   "license": "Apache-2.0",
   "type": "module",
+  "engines": {
+    "bun": ">=1.4.5"
+  },
   "scripts": {
-    "dev": "vite",
+    "dev": "bun frontend.ts dev",
     "tauri": "tauri",
-    "build": "tsc -b && vite build",
-    "lint": "eslint .",
-    "preview": "vite preview",
-    "third-party-licenses": "node scripts/generate-third-party-licenses.mjs"
+    "check": "bun check --no-script --jsx preserve --jsxImportSource @solidjs/web --lib ESNext,DOM,DOM.Iterable --allowImportingTsExtensions",
+    "typecheck": "bun check",
+    "build": "bun run typecheck && bun frontend.ts build",
+    "preview": "bun frontend.ts preview",
+    "third-party-licenses": "cargo run -p scripts -- third-party-licenses"
   },
   "dependencies": {
-    "@tailwindcss/vite": "^4.3.3",
-    "@tauri-apps/api": "^2.11.1",
-    "@tauri-apps/plugin-process": "^2.3.1",
-    "@tauri-apps/plugin-updater": "^2.10.1",
-    "clsx": "^2.1.1",
-    "lucide-react": "^1.33.0",
-    "react": "^19.2.8",
-    "react-dom": "^19.2.8",
-    "tailwindcss": "^4.3.3"
+    "@tauri-apps/api": "^2",
+    "@tauri-apps/plugin-process": "^2",
+    "@tauri-apps/plugin-updater": "github:tauri-apps/tauri-plugin-updater#v2",
+    "@vanilla-extract/css": "^1.21.3",
+    "@vanilla-extract/dynamic": "^2.1.5",
+    "@vanilla-extract/recipes": "^0.5.7",
+    "@lucide/solid": "^1",
+    "@solidjs/web": "^2",
+    "solid-js": "^2"
   },
   "devDependencies": {
-    "@eslint/js": "^10.0.1",
-    "@tauri-apps/cli": "^2.11.4",
-    "@types/node": "^24.13.3",
-    "@types/react": "^19.2.18",
-    "@types/react-dom": "^19.2.4",
-    "@vitejs/plugin-react": "^6.0.5",
-    "eslint": "^10.8.1",
-    "eslint-plugin-react-hooks": "^7.1.1",
-    "eslint-plugin-react-refresh": "^0.5.4",
-    "globals": "^17.11.0",
-    "typescript": "~6.0.3",
-    "typescript-eslint": "^8.67.0",
-    "vite": "^8.2.4"
+    "@earthlings/solid-bun-plugin": "github:earthlings-dev/solid-bun-plugin#main",
+    "@earthlings/vanilla-extract-plugin-bun": "github:earthlings-dev/vanilla-extract-plugin-bun#main",
+    "@tauri-apps/cli": "^2",
+    "@types/bun": "^1.5.0"
   }
 }

@@ -1,18 +1,18 @@
 import {
   Sparkles,
   Play,
-  AlertTriangle,
-  Loader2,
+  TriangleAlert,
+  LoaderCircle,
   Calendar,
   ExternalLink,
-  CheckCircle2,
-} from "lucide-react";
-import { clsx } from "clsx";
-import { useState } from "react";
+  CircleCheck,
+} from "@lucide/solid";
+import { createSignal, Show } from "solid-js";
 import { isDesktop, openAnalysis } from "../lib/api";
-import { useAnalysis } from "../lib/useAnalysis";
+import { useApplication, message, type AnalysisWindow, type AnalysisVoice } from "../lib/application";
 import { AnalysesView } from "./AnalysesView";
-import type { AnalysisWindow, AnalysisVoice } from "../lib/analysisContext";
+import * as s from "../styles/tools.css.ts";
+import * as ui from "../styles/base.css.ts";
 
 const WINDOWS: { value: AnalysisWindow; label: string; hint: string }[] = [
   { value: "day", label: "Last Day", hint: "24h" },
@@ -27,101 +27,67 @@ const VOICES: { value: AnalysisVoice; label: string }[] = [
 ];
 
 export function AnalyzeView() {
-  const { status, window, voice, result, error, setWindow, setVoice, run } =
-    useAnalysis();
-  const loading = status === "running";
-  const desktop = isDesktop();
-  const [openError, setOpenError] = useState<string | null>(null);
-  // Once the user opens a report, hide its "ready" banner. Tracked by id so a
-  // fresh run's banner still appears.
-  const [openedId, setOpenedId] = useState<string | null>(null);
-
-  const open = async () => {
-    if (!result) return;
-    setOpenError(null);
-    setOpenedId(result.id); // optimistically dismiss the banner
+  const { analysis } = useApplication();
+  const [openError, setOpenError] = createSignal("");
+  const [opened, setOpened] = createSignal("");
+  async function open(id: string) {
+    setOpenError("");
     try {
-      await openAnalysis(result.id);
-    } catch (e) {
-      setOpenError(e instanceof Error ? e.message : String(e));
-      setOpenedId(null); // reopen the banner so they can retry / see the error
+      await openAnalysis(id);
+      setOpened(id);
+    } catch (error) {
+      setOpenError(message(error));
     }
-  };
-
+  }
   return (
-    <div className="max-w-4xl mx-auto p-6 space-y-6">
-      <div>
-        <h2 className="text-lg font-medium flex items-center gap-2">
-          <Sparkles size={18} className="text-[var(--accent)]" />
-          Analyze Sessions
+    <div class={ui.page}>
+      <header>
+        <h2 class={ui.title}>
+          <Sparkles size={18} /> Analyze Sessions
         </h2>
-        <p className="text-sm text-[var(--text-secondary)] mt-1">
-          Runs a headless Kiro analysis of your recent sessions and produces an
-          HTML report. Only optimized signals (tool success/failure counts and
-          error categories) are sent — never raw transcripts or tool
-          inputs/outputs. Kiro pulls more detail on demand through a local
-          read-only MCP tool.
+        <p class={ui.subtitle}>
+          Kiro CLI uses its model service to create a local HTML report. It receives usage and tool statistics
+          and can request your prompts through MCP. Raw tool inputs and outputs stay local. Analysis may use
+          credits.
         </p>
-      </div>
-
-      {/* Controls */}
-      <div className="bg-[var(--bg-secondary)] border border-[var(--border)] rounded-lg p-4 space-y-4">
-        <div>
-          <label className="text-xs uppercase tracking-wide text-[var(--text-secondary)] flex items-center gap-1.5 mb-2">
-            <Calendar size={12} /> Time window
-          </label>
-          <div className="flex gap-2">
-            {WINDOWS.map((w) => (
-              <button
-                key={w.value}
-                onClick={() => setWindow(w.value)}
-                disabled={loading}
-                className={clsx(
-                  "flex-1 px-3 py-2 rounded-md text-sm border transition-colors disabled:opacity-50",
-                  window === w.value
-                    ? "bg-[var(--accent)]/15 border-[var(--accent)]/40 text-[var(--accent)]"
-                    : "border-[var(--border)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:border-[var(--text-secondary)]/40",
-                )}
-              >
-                {w.label}
-                <span className="ml-1.5 text-[10px] opacity-60">{w.hint}</span>
-              </button>
-            ))}
-          </div>
+      </header>
+      <section class={s.field}>
+        <h3 class={ui.sectionTitle}>
+          <Calendar size={13} /> Time window
+        </h3>
+        <div class={s.choices}>
+          {WINDOWS.map((option) => (
+            <button
+              class={s.choice}
+              disabled={analysis.running()}
+              aria-pressed={analysis.period() === option.value ? "true" : "false"}
+              onClick={() => analysis.setPeriod(option.value)}
+            >
+              {option.label} <small>{option.hint}</small>
+            </button>
+          ))}
         </div>
-
-        <div>
-          <label className="text-xs uppercase tracking-wide text-[var(--text-secondary)] block mb-2">
-            Voice
-          </label>
-          <div className="flex gap-2">
-            {VOICES.map((v) => (
-              <button
-                key={v.value}
-                onClick={() => setVoice(v.value)}
-                disabled={loading}
-                className={clsx(
-                  "flex-1 px-3 py-1.5 rounded-md text-xs border transition-colors disabled:opacity-50",
-                  voice === v.value
-                    ? "bg-[var(--bg-tertiary)] border-[var(--text-secondary)]/40 text-[var(--text-primary)]"
-                    : "border-[var(--border)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]",
-                )}
-              >
-                {v.label}
-              </button>
-            ))}
-          </div>
+        <h3 class={ui.sectionTitle}>Voice</h3>
+        <div class={s.choices}>
+          {VOICES.map((option) => (
+            <button
+              class={s.choice}
+              disabled={analysis.running()}
+              aria-pressed={analysis.voice() === option.value ? "true" : "false"}
+              onClick={() => analysis.setVoice(option.value)}
+            >
+              {option.label}
+            </button>
+          ))}
         </div>
-
         <button
-          onClick={run}
-          disabled={loading || !desktop}
-          className="w-full flex items-center justify-center gap-2 px-4 py-2.5 rounded-md bg-[var(--accent)] text-white text-sm font-medium hover:bg-[var(--accent-hover)] transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+          class={ui.action({ intent: "primary" })}
+          disabled={analysis.running() || !isDesktop()}
+          onClick={analysis.run}
         >
-          {loading ? (
+          {analysis.running() ? (
             <>
-              <Loader2 size={16} className="animate-spin" /> Analyzing… (this can
-              take a minute)
+              <LoaderCircle size={16} class={ui.spinner} /> Analyzing…
             </>
           ) : (
             <>
@@ -129,51 +95,33 @@ export function AnalyzeView() {
             </>
           )}
         </button>
-
-        {!desktop && (
-          <p className="text-xs text-amber-400/90 flex items-center gap-1.5">
-            <AlertTriangle size={12} /> Analysis launches the local kiro-cli and
-            is only available in the desktop app.
+        {!isDesktop() && (
+          <p class={ui.warning}>
+            <TriangleAlert size={14} /> Analysis requires the desktop app and Kiro CLI.
           </p>
         )}
-      </div>
-
-      {error && (
-        <div className="bg-red-500/10 border border-red-500/30 rounded-lg p-4 text-sm text-red-300">
-          <div className="flex items-center gap-2 font-medium mb-1">
-            <AlertTriangle size={14} /> Analysis failed
-          </div>
-          <pre className="whitespace-pre-wrap font-mono text-xs opacity-90">
-            {error}
-          </pre>
+      </section>
+      <Show when={analysis.error()}>
+        <div class={ui.error} role="alert">
+          Analysis failed<p>{analysis.error()}</p>
         </div>
-      )}
-
-      {status === "done" && result && openedId !== result.id && (
-        <div className="bg-emerald-500/10 border border-emerald-500/30 rounded-lg p-4 space-y-3">
-          <div className="flex items-center gap-2 text-emerald-300 font-medium">
-            <CheckCircle2 size={16} /> Report ready
-          </div>
-          <p className="text-sm text-[var(--text-secondary)]">
-            Your {result.window} analysis was generated and saved. It also
-            appears in the History tab.
-          </p>
-          <button
-            onClick={open}
-            className="inline-flex items-center gap-2 px-4 py-2 rounded-md bg-[var(--accent)] text-white text-sm font-medium hover:bg-[var(--accent-hover)] transition-colors"
-          >
-            <ExternalLink size={15} /> Open report in browser
-          </button>
-          {openError && (
-            <p className="text-xs text-red-300 flex items-center gap-1.5">
-              <AlertTriangle size={12} /> {openError}
-            </p>
-          )}
-        </div>
-      )}
-
-      {/* Past analyses — reloads whenever a new run completes. */}
-      <AnalysesView reloadKey={result?.id ?? "none"} />
+      </Show>
+      <Show when={analysis.result()} keyed>
+        {(record) => (
+          <Show when={record.id !== opened()}>
+            <div class={s.ready}>
+              <CircleCheck size={16} /> Report ready
+              <button class={ui.action({ intent: "primary" })} onClick={() => open(record.id)}>
+                <ExternalLink size={14} /> Open report in browser
+              </button>
+              <Show when={openError()}>
+                <p class={ui.error}>{openError()}</p>
+              </Show>
+            </div>
+          </Show>
+        )}
+      </Show>
+      <AnalysesView reloadKey={analysis.result()?.id} />
     </div>
   );
 }

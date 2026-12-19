@@ -2,7 +2,7 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
-    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <link rel="icon" type="image/svg+xml" href="./public/favicon.svg" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Kiro Sessions Inspector</title>
     <!-- Applied the instant the HTML parses, before the external CSS bundle
@@ -35,8 +35,7 @@
   </head>
   <body>
     <div id="root">
-      <!-- Static fallback shown until React mounts and takes over #root;
-           removed automatically once real content renders into this node. -->
+      <!-- Solid replaces the loading indicator when the app mounts. -->
       <div id="initial-loading" aria-hidden="true">
         <svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
           <circle
@@ -51,6 +50,6 @@
         </svg>
       </div>
     </div>
-    <script type="module" src="/src/main.tsx"></script>
+    <script type="module" src="./src/main.tsx"></script>
   </body>
 </html>

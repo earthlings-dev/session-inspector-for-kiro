@@ -1,24 +1,19 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import {
-  Search,
-  Loader2,
-  AlertTriangle,
-  RefreshCw,
-  Archive,
-  Database,
-} from "lucide-react";
-import { clsx } from "clsx";
+import { createEffect, createSignal, For, Show } from "solid-js";
+import { Archive, Database, LoaderCircle, RefreshCw, Search, TriangleAlert } from "@lucide/solid";
+import { useLatestRequest } from "../lib/useLatestRequest";
+import { formatCount } from "../lib/format";
 import {
   isDesktop,
   searchSessions,
   reindexSessions,
   searchIndexStats,
-  type SearchHit,
+  type SearchResults,
   type IndexStats,
 } from "../lib/api";
-import type { Source } from "../lib/source";
-import { ALL_SOURCES, SOURCE_LABELS, SOURCE_BADGE_CLASS } from "../lib/source";
+import { ALL_SOURCES, SOURCE_LABELS, type Source } from "../lib/source";
 import { SourceIcon } from "./SourceIcon";
+import * as s from "../styles/search.css.ts";
+import * as ui from "../styles/base.css.ts";
 
 interface Props {
   /** Open an on-disk session in the Session view. */
@@ -46,290 +41,198 @@ function relativeTime(ms: number | null): string {
   return `${Math.round(hr / 24)}d ago`;
 }
 
-/**
- * Renders a snippet whose highlighted terms are wrapped in `<mark>` by the
- * backend's FTS5 snippet(). We escape everything else and only re-allow the
- * `<mark>`/`</mark>` markers so the highlight can't inject arbitrary HTML.
- */
-function Snippet({ text }: { text: string }) {
-  const escaped = text
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/&lt;mark&gt;/g, "<mark>")
-    .replace(/&lt;\/mark&gt;/g, "</mark>");
+/** Only the two FTS markers have special meaning. All other text stays text. */
+function Snippet(props: { text: string }) {
   return (
-    <span
-      className="[&_mark]:bg-[var(--accent)]/30 [&_mark]:text-[var(--text-primary)] [&_mark]:rounded [&_mark]:px-0.5"
-      dangerouslySetInnerHTML={{ __html: escaped }}
-    />
+    <>
+      {props.text
+        .split(/(<mark>.*?<\/mark>)/gs)
+        .map((part, i) => (i % 2 === 1 ? <mark>{part.slice(6, -7)}</mark> : part))}
+    </>
   );
 }
 
-export function SearchView({ onOpenSession }: Props) {
-  const desktop = isDesktop();
-  const [query, setQuery] = useState("");
-  const [sourceFilter, setSourceFilter] = useState<SourceFilter>("all");
-  const [hits, setHits] = useState<SearchHit[]>([]);
-  const [total, setTotal] = useState(0);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [stats, setStats] = useState<IndexStats | null>(null);
-  const [reindexing, setReindexing] = useState(false);
-  const [searched, setSearched] = useState(false);
-  const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+export function SearchView(props: Props) {
+  if (!isDesktop())
+    return (
+      <p class={ui.warning}>
+        <TriangleAlert size={14} /> Full-text search uses the local index in the desktop app.
+      </p>
+    );
+  const [query, setQuery] = createSignal("");
+  const [source, setSource] = createSignal<SourceFilter>("all");
+  const [matches, setMatches] = createSignal<SearchResults | null>(null);
+  const [loading, setLoading] = createSignal(false);
+  const [searchError, setSearchError] = createSignal("");
+  const [indexError, setIndexError] = createSignal("");
+  const [stats, setStats] = createSignal<IndexStats | null>(null);
+  const [reindexing, setReindexing] = createSignal(false);
+  const [revision, setRevision] = createSignal(0);
+  const results = useLatestRequest();
+  const index = useLatestRequest();
 
-  const loadStats = useCallback(() => {
-    if (!desktop) return;
-    searchIndexStats()
-      .then(setStats)
-      .catch(() => {});
-  }, [desktop]);
-
-  useEffect(() => {
-    loadStats();
-  }, [loadStats]);
-
-  const runSearch = useCallback(
-    (q: string, source: SourceFilter) => {
-      const trimmed = q.trim();
-      if (trimmed.length < MIN_QUERY_LEN) {
-        setHits([]);
-        setTotal(0);
-        setSearched(false);
-        setLoading(false);
-        return;
-      }
-      setLoading(true);
-      setError(null);
-      searchSessions(trimmed, {
-        source: source === "all" ? undefined : source,
-        limit: 50,
-      })
-        .then((r) => {
-          setHits(r.hits);
-          setTotal(r.total);
-          setSearched(true);
-        })
-        .catch((e) => setError(e instanceof Error ? e.message : String(e)))
-        .finally(() => setLoading(false));
+  void index.run(searchIndexStats, setStats, setIndexError);
+  createEffect(
+    () => ({ term: query().trim(), filter: source(), revision: revision() }),
+    ({ term, filter }) => {
+      results.invalidate();
+      setSearchError("");
+      setMatches(null);
+      setLoading(term.length >= MIN_QUERY_LEN);
+      if (term.length < MIN_QUERY_LEN) return undefined;
+      const timer = setTimeout(() => {
+        const opts = filter === "all" ? { limit: 50 } : { limit: 50, source: filter };
+        void results.run(
+          () => searchSessions(term, opts),
+          setMatches,
+          setSearchError,
+          () => setLoading(false),
+        );
+      }, DEBOUNCE_MS);
+      return () => clearTimeout(timer);
     },
-    [],
   );
 
-  // Debounced search as the user types / changes the filter.
-  useEffect(() => {
-    if (!desktop) return;
-    if (debounceRef.current) clearTimeout(debounceRef.current);
-    debounceRef.current = setTimeout(() => runSearch(query, sourceFilter), DEBOUNCE_MS);
-    return () => {
-      if (debounceRef.current) clearTimeout(debounceRef.current);
-    };
-  }, [query, sourceFilter, desktop, runSearch]);
-
-  const reindex = async (full: boolean) => {
+  function reindex(full: boolean) {
     setReindexing(true);
-    setError(null);
-    try {
-      const s = await reindexSessions(full);
-      setStats(s);
-      // Refresh current results against the updated index.
-      runSearch(query, sourceFilter);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
-    } finally {
-      setReindexing(false);
-    }
-  };
-
-  if (!desktop) {
-    return (
-      <div className="max-w-4xl mx-auto p-6">
-        <p className="text-sm text-amber-400/90 flex items-center gap-1.5">
-          <AlertTriangle size={14} /> Full-text search runs against a local index
-          and is only available in the desktop app.
-        </p>
-      </div>
+    setIndexError("");
+    void index.run(
+      () => reindexSessions(full),
+      (updated) => {
+        setStats(updated);
+        setRevision((n) => n + 1);
+      },
+      setIndexError,
+      () => setReindexing(false),
     );
   }
 
   return (
-    <div className="max-w-4xl mx-auto p-6 space-y-4">
-      <div>
-        <h2 className="text-lg font-medium flex items-center gap-2">
-          <Search size={18} className="text-[var(--accent)]" />
-          Search Sessions
+    <section class={ui.page}>
+      <header>
+        <h2 class={ui.title}>
+          <Search size={18} /> Search Sessions
         </h2>
-        <p className="text-sm text-[var(--text-secondary)] mt-1">
-          Free-text search across all indexed sessions. Sessions deleted from
-          disk after indexing remain searchable.
+        <p class={ui.subtitle}>
+          Search all indexed sessions. Archived sessions remain searchable after their files are deleted.
         </p>
-      </div>
-
-      {/* Search box */}
-      <div className="relative">
-        <Search
-          size={16}
-          className="absolute left-3 top-1/2 -translate-y-1/2 text-[var(--text-secondary)]"
-        />
+      </header>
+      <div class={s.query}>
         <input
-          autoFocus
-          value={query}
-          onChange={(e) => setQuery(e.target.value)}
-          autoCorrect="off"
-          autoCapitalize="off"
-          autoComplete="off"
-          spellCheck={false}
-          placeholder="Search prompts, responses… use &quot;quotes&quot; for a phrase"
-          className="w-full pl-9 pr-9 py-2.5 rounded-md bg-[var(--bg-secondary)] border border-[var(--border)] text-sm outline-none focus:border-[var(--accent)]/50 transition-colors"
+          autofocus
+          type="search"
+          class={ui.input}
+          aria-label="Search sessions"
+          autocomplete="off"
+          spellcheck={false}
+          placeholder={'Search prompts and responses… use "quotes" for a phrase'}
+          value={query()}
+          onInput={(event) => setQuery(event.currentTarget.value)}
         />
-        {loading && (
-          <Loader2
-            size={16}
-            className="absolute right-3 top-1/2 -translate-y-1/2 text-[var(--text-secondary)] animate-spin"
-          />
-        )}
+        <Show when={loading()}>
+          <span class={s.indicator}>
+            <LoaderCircle size={16} class={ui.spinner} />
+          </span>
+        </Show>
       </div>
-
-      {/* Filters + index status */}
-      <div className="flex items-center justify-between flex-wrap gap-2">
-        <div className="flex gap-1">
-          {(["all", ...ALL_SOURCES] as SourceFilter[]).map((f) => (
-            <button
-              key={f}
-              onClick={() => setSourceFilter(f)}
-              className={clsx(
-                "px-2.5 py-1 text-[11px] rounded transition-colors flex items-center gap-1",
-                sourceFilter === f
-                  ? "bg-[var(--bg-tertiary)] text-[var(--text-primary)]"
-                  : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]",
+      <div class={s.toolbar}>
+        <div class={s.controls}>
+          {(["all", ...ALL_SOURCES] as const).map((filter) => (
+            <button class={ui.option({ active: source() === filter })} onClick={() => setSource(filter)}>
+              {filter === "all" ? (
+                "All"
+              ) : (
+                <>
+                  <SourceIcon source={filter} size={10} /> {SOURCE_LABELS[filter]}
+                </>
               )}
-            >
-              {f !== "all" && <SourceIcon source={f} size={10} />}
-              {f === "all" ? "All" : SOURCE_LABELS[f]}
             </button>
           ))}
         </div>
-
-        <div className="flex items-center gap-3 text-[11px] text-[var(--text-secondary)]">
-          {stats && (
-            <span className="flex items-center gap-1" title="Indexed content">
-              <Database size={11} />
-              {stats.sessionCount} sessions
-              {stats.archivedCount > 0 && (
-                <span className="flex items-center gap-0.5 ml-1 text-amber-400/80">
-                  <Archive size={10} /> {stats.archivedCount} archived
-                </span>
-              )}
-              <span className="opacity-60 ml-1">
-                · indexed {relativeTime(stats.lastIndexedAt)}
-              </span>
-            </span>
-          )}
+        <div class={s.controls}>
+          <Show when={stats()}>
+            {(indexStats) => (
+              <>
+                <Database size={12} /> {formatCount(indexStats().sessionCount, "session")}
+                {indexStats().archivedCount > 0 && (
+                  <span>
+                    <Archive size={10} /> {indexStats().archivedCount} archived
+                  </span>
+                )}
+                <span>Indexed {relativeTime(indexStats().lastIndexedAt)}</span>
+              </>
+            )}
+          </Show>
           <button
-            onClick={() => reindex(false)}
-            disabled={reindexing}
+            class={ui.action()}
+            disabled={reindexing()}
             title="Incrementally update the index"
-            className="flex items-center gap-1 px-2 py-1 rounded hover:bg-[var(--bg-tertiary)] transition-colors disabled:opacity-50"
+            onClick={() => reindex(false)}
           >
-            <RefreshCw size={11} className={clsx(reindexing && "animate-spin")} />
-            Reindex
+            <RefreshCw class={reindexing() ? ui.spinner : ""} size={12} /> Reindex
           </button>
           <button
-            onClick={() => reindex(true)}
-            disabled={reindexing}
+            class={ui.action()}
+            disabled={reindexing()}
             title="Rebuild the entire index from scratch"
-            className="px-2 py-1 rounded hover:bg-[var(--bg-tertiary)] transition-colors disabled:opacity-50"
+            onClick={() => reindex(true)}
           >
             Rebuild
           </button>
         </div>
       </div>
-
-      {error && (
-        <div className="bg-red-500/10 border border-red-500/30 rounded-lg p-3 text-sm text-red-300 flex items-center gap-2">
-          <AlertTriangle size={14} /> {error}
-        </div>
-      )}
-
-      {/* Results */}
-      {searched && (
-        <p className="text-xs text-[var(--text-secondary)]">
-          {total} {total === 1 ? "session" : "sessions"} matched
-          {total > hits.length && ` (showing first ${hits.length})`}
+      <Show when={searchError() || indexError()}>
+        <p class={ui.error} role="alert">
+          {searchError() || indexError()}
         </p>
-      )}
-
-      <div className="space-y-2">
-        {hits.map((hit) => {
-          const clickable = hit.onDisk;
-          return (
-            <div
-              key={`${hit.source}:${hit.sessionId}`}
-              onClick={() =>
-                clickable && onOpenSession(hit.workspaceId, hit.sessionId)
-              }
-              className={clsx(
-                "border rounded-lg p-3 transition-colors",
-                clickable
-                  ? "border-[var(--border)] hover:border-[var(--accent)]/40 hover:bg-[var(--bg-secondary)] cursor-pointer"
-                  : "border-[var(--border)] opacity-80",
-              )}
-            >
-              <div className="flex items-center gap-2 mb-1.5">
-                <span
-                  className={clsx(
-                    "inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] border",
-                    SOURCE_BADGE_CLASS[hit.source],
-                  )}
-                >
-                  <SourceIcon source={hit.source} size={9} />
-                  {SOURCE_LABELS[hit.source]}
-                </span>
-                <span className="text-sm font-medium truncate">
-                  {hit.title || "Untitled session"}
-                </span>
-                {!hit.onDisk && (
-                  <span
-                    className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[10px] bg-amber-500/10 text-amber-300 border border-amber-500/30"
-                    title="Files deleted from disk; showing indexed snippets"
+      </Show>
+      <Show when={matches()} keyed>
+        {(found) => (
+          <>
+            <p class={ui.subtitle}>
+              {formatCount(found.total, "session")} matched
+              {found.total > found.hits.length && ` (showing first ${found.hits.length})`}
+            </p>
+            <div class={s.results}>
+              <For
+                each={found.hits}
+                fallback={<div class={ui.empty}>No sessions matched “{query().trim()}”.</div>}
+              >
+                {(hit) => (
+                  <button
+                    class={s.hit}
+                    disabled={!hit.onDisk}
+                    onClick={() => props.onOpenSession(hit.workspaceId, hit.sessionId)}
                   >
-                    <Archive size={9} /> archived
-                  </span>
+                    <span class={s.heading}>
+                      <span class={ui.badge[hit.source]}>
+                        <SourceIcon source={hit.source} size={9} />
+                        {SOURCE_LABELS[hit.source]}
+                      </span>
+                      <span class={s.title}>{hit.title || "Untitled session"}</span>
+                      {!hit.onDisk && (
+                        <span title="Files deleted from disk">
+                          <Archive size={10} /> archived
+                        </span>
+                      )}
+                      <span class={s.role}>{formatCount(hit.matchCount, "match", "matches")}</span>
+                    </span>
+                    {hit.workspacePath && <span class={s.path}>{hit.workspacePath}</span>}
+                    <For each={hit.snippets}>
+                      {(snippet) => (
+                        <span class={s.snippet}>
+                          <span class={s.role}>{snippet.role}</span>
+                          <Snippet text={snippet.text} />
+                        </span>
+                      )}
+                    </For>
+                  </button>
                 )}
-                <span className="ml-auto text-[11px] text-[var(--text-secondary)] shrink-0">
-                  {hit.matchCount} {hit.matchCount === 1 ? "match" : "matches"}
-                </span>
-              </div>
-
-              {hit.workspacePath && (
-                <p className="text-[11px] text-[var(--text-secondary)] truncate mb-1.5">
-                  {hit.workspacePath}
-                </p>
-              )}
-
-              <div className="space-y-1">
-                {hit.snippets.map((s, i) => (
-                  <div key={i} className="flex gap-2 text-xs">
-                    <span className="text-[10px] uppercase tracking-wide text-[var(--text-secondary)] shrink-0 w-14 pt-0.5">
-                      {s.role}
-                    </span>
-                    <span className="text-[var(--text-secondary)] break-words">
-                      <Snippet text={s.text} />
-                    </span>
-                  </div>
-                ))}
-              </div>
+              </For>
             </div>
-          );
-        })}
-      </div>
-
-      {searched && !loading && hits.length === 0 && !error && (
-        <div className="text-center text-sm text-[var(--text-secondary)] py-10">
-          No sessions matched “{query.trim()}”.
-        </div>
-      )}
-    </div>
+          </>
+        )}
+      </Show>
+    </section>
   );
 }
