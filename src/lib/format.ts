@@ -6,6 +6,7 @@ export function formatCount(count: number, label: string, plural = label + "s"):
 /** Format a millisecond duration as a compact human string (e.g. "2h 14m", "45m 12s", "1d 3h"). */
 export function formatDuration(ms: number): string {
   if (!ms || ms <= 0) return "0m";
+  if (ms < 1000) return ms + "ms";
   const totalSec = Math.floor(ms / 1000);
   const days = Math.floor(totalSec / 86400);
   const hours = Math.floor((totalSec % 86400) / 3600);

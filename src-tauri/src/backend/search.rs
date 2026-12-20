@@ -38,10 +38,12 @@ pub(super) struct SearchHit {
 /// A matching part of a transcript message.
 #[derive(Debug, Clone, Serialize)]
 pub(super) struct Snippet {
+  /// Indexed message position for navigation.
+  pub position: i64,
   /// Speaker that produced the message.
-  pub role: String,
+  pub role:     String,
   /// Excerpt with hits delimited by `<mark>` tags.
-  pub text: String,
+  pub text:     String,
 }
 
 /// One page of distinct matching sessions.
@@ -74,6 +76,12 @@ pub(super) struct IndexStats {
 /// Optional restrictions on session metadata.
 #[derive(Debug, Clone, Default)]
 pub(super) struct SearchFilters {
+  /// Inclusive and exclusive bounds for indexed message times.
+  pub interval:       Option<[i64; 2]>,
+  /// JSON array of allowed session IDs.
+  pub ids:            Option<String>,
+  /// Optional speaker.
+  pub role:           Option<String>,
   /// Match the stored session format.
   pub source:         Option<String>,
   /// Match the exact working directory.

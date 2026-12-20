@@ -1,24 +1,24 @@
-import { createMemo, createSignal, Match, onSettled, Show, Switch } from "solid-js";
-import { LoaderCircle } from "@lucide/solid";
-import * as s from "./styles/shell.css.ts";
-import * as ui from "./styles/base.css.ts";
-import { listen } from "@tauri-apps/api/event";
+import { createMemo, Match, Show, Switch } from "solid-js";
 import { Sidebar } from "./components/Sidebar";
 import { SessionView } from "./components/SessionView";
-import { Dashboard } from "./components/Dashboard";
+import { Dashboard, SessionTable } from "./components/Dashboard";
 import { AnalyzeView } from "./components/AnalyzeView";
 import { SearchView } from "./components/SearchView";
 import { SettingsView } from "./components/SettingsView";
 import { Tabs } from "./components/Tabs";
+import { Filters } from "./components/Filters";
+import { ProjectsView } from "./components/ProjectsView";
 import { UpdateBanner } from "./components/UpdateBanner";
 import type { Source } from "./lib/source";
-import { listWorkspaces, getSessionDetail, isDesktop } from "./lib/api";
+import type { Facts } from "./lib/scope";
 import { workflowIndex } from "./lib/workflow";
-import { useLatestRequest } from "./lib/useLatestRequest";
+import { Inspector, buildInspector, useInspector } from "./lib/inspector";
+import * as s from "./styles/shell.css.ts";
+import * as ui from "./styles/base.css.ts";
+import "./styles/inspector.css.ts";
 
 export type { Source };
-
-export type View = "dashboard" | "session" | "workspace" | "search" | "analyze" | "settings";
+export type View = "dashboard" | "projects" | "session" | "tokens" | "search" | "analyze" | "settings";
 
 export interface Workspace {
   id: string;
@@ -70,6 +70,8 @@ export interface WorkflowRun {
 }
 
 export interface Action {
+  at?: number | null;
+  durationMs?: number | null;
   actionType: string;
   rawToolName?: string;
   actionState?: string;
@@ -88,6 +90,7 @@ export interface Action {
 export type Block = { type: "text"; text: string } | ({ type: "action" } & Action);
 
 export interface SessionDetail {
+  facts?: Facts;
   source: Source;
   sessionId: string;
   title: string;
@@ -103,6 +106,7 @@ export interface SessionDetail {
   /** Legacy CLI (v2) session format version. Absent for IDE/Unified sessions. */
   cliVersion?: number;
   history: {
+    at?: number | null;
     role: string;
     content: string;
     executionId?: string;
@@ -115,151 +119,93 @@ export interface SessionDetail {
   }[];
 }
 
-function IndexProgress() {
-  const [progress, setProgress] = createSignal<[number, number]>([0, 0]);
-  onSettled(() => {
-    if (!isDesktop()) return undefined;
-    const listener = listen<[number, number]>("index-progress", ({ payload }) => setProgress(payload));
-    return () => {
-      void listener.then((stop) => stop());
-    };
-  });
+function Body() {
+  const x = useInspector();
+  const workflows = createMemo(() => workflowIndex(x.data().workspaces));
+  const detail = () => x.view() === "session" && !!x.selected();
+  const errors = () => [x.error(), x.indexError(), x.storageError()].filter(Boolean).join(" · ");
   return (
-    <Show when={progress()[1]}>
-      <div role="status" class={s.indexStatus}>
-        Updating search index · {progress()[0].toLocaleString()} / {progress()[1].toLocaleString()} sessions
-      </div>
-    </Show>
-  );
-}
-
-function App() {
-  const [workspaces, setWorkspaces] = createSignal<Workspace[]>([]);
-  const [selected, setSelected] = createSignal<{ workspaceId: string; sessionId: string } | null>(null);
-  const [workspaceId, setWorkspaceId] = createSignal<string | null>(null);
-  const [session, setSession] = createSignal<SessionDetail | null>(null);
-  const [loading, setLoading] = createSignal(false);
-  const [view, setView] = createSignal<View>("dashboard");
-  const [refreshing, setRefreshing] = createSignal(false);
-  const [workspaceError, setWorkspaceError] = createSignal("");
-  const [sessionError, setSessionError] = createSignal("");
-  const [revision, setRevision] = createSignal(0);
-  const workflows = createMemo(() => workflowIndex(workspaces()));
-  const workspace = createMemo(() => workspaces().find((group) => group.id === workspaceId()));
-  const listing = useLatestRequest();
-  const transcript = useLatestRequest();
-
-  function load(refresh = false) {
-    if (!isDesktop()) return;
-    setRefreshing(true);
-    void listing.run(
-      () => listWorkspaces(refresh),
-      (groups) => {
-        setWorkspaces(groups);
-        setWorkspaceError("");
-        if (refresh) setRevision((n) => n + 1);
-      },
-      setWorkspaceError,
-      () => setRefreshing(false),
-    );
-  }
-
-  function openSession(id: string, sessionId: string) {
-    setSelected({ workspaceId: id, sessionId });
-    setWorkspaceId(id);
-    setView("session");
-    setLoading(true);
-    setSessionError("");
-    setSession(null);
-    void transcript.run(
-      () => getSessionDetail(id, sessionId),
-      setSession,
-      setSessionError,
-      () => setLoading(false),
-    );
-  }
-
-  onSettled(() => load());
-  return (
-    <div class={s.window}>
+    <>
+      <Tabs />
       <UpdateBanner />
+      <Filters />
+      <Show when={errors()}>
+        <div role="alert" class={ui.error}>
+          {errors()}{" "}
+          <button class="control" onClick={() => void x.refresh(true)}>
+            Retry
+          </button>
+        </div>
+      </Show>
       <div class={s.body}>
-        <Sidebar
-          workspaces={workspaces()}
-          selectedSession={selected()}
-          selectedWorkspaceId={workspaceId()}
-          onSelect={openSession}
-          onSelectWorkspace={(id) => {
-            setWorkspaceId(id);
-            setView("workspace");
-          }}
-          onRefresh={() => load(true)}
-          refreshing={refreshing()}
-        />
+        <Show when={!x.prefs().collapsed}>
+          <Sidebar />
+        </Show>
         <main class={s.main}>
-          <Tabs view={view()} onViewChange={setView} />
-          <IndexProgress />
-          <Show when={workspaceError()}>
-            <p role="alert" class={ui.error}>
-              {workspaceError()}
-            </p>
-          </Show>
-          <div class={s.content({ transcript: view() === "session" && !!session() })}>
+          <div class={s.content({ transcript: detail() })} ref={x.attach}>
             <Switch>
-              <Match when={view() === "dashboard"}>
-                <Dashboard revision={revision()} />
+              <Match when={x.view() === "dashboard" || x.view() === "tokens"}>
+                <Dashboard />
               </Match>
-              <Match when={view() === "search"}>
-                <SearchView onOpenSession={openSession} />
+              <Match when={x.view() === "search"}>
+                <SearchView />
               </Match>
-              <Match when={view() === "analyze"}>
+              <Match when={x.view() === "projects"}>
+                <ProjectsView />
+              </Match>
+              <Match when={x.view() === "analyze"}>
                 <AnalyzeView />
               </Match>
-              <Match when={view() === "settings"}>
+              <Match when={x.view() === "settings"}>
                 <SettingsView />
               </Match>
-              <Match when={view() === "workspace"}>
-                <Show
-                  when={workspace()}
-                  fallback={<div class={ui.empty}>Select a workspace or session to see its dashboard</div>}
-                >
-                  {(active) => (
-                    <Dashboard
-                      revision={revision()}
-                      workspacePath={active().path}
-                      workspaceName={active().name}
-                    />
-                  )}
-                </Show>
+              <Match when={!x.selected()}>
+                <section class="page">
+                  <header class="between">
+                    <h2>Sessions</h2>
+                    <span class="muted">{x.scope().rows.length.toLocaleString()} in view</span>
+                  </header>
+                  <SessionTable rows={x.scope().rows} />
+                </section>
               </Match>
-              <Match when={loading()}>
-                <div class={ui.empty}>
-                  <LoaderCircle class={ui.spinner} size={16} /> Loading session…
+              <Match when={x.sessionError()}>
+                <div role="alert" class={ui.error}>
+                  {x.sessionError()}{" "}
+                  <button class="control" onClick={x.back}>
+                    Back
+                  </button>
                 </div>
               </Match>
-              <Match when={sessionError()}>
-                <p role="alert" class={ui.error}>
-                  {sessionError()}
-                </p>
-              </Match>
-              <Match when={session()} keyed>
-                {(detail) => (
-                  <SessionView
-                    session={detail}
-                    workflow={workflows().get(detail.sessionId)}
-                    onOpenSession={openSession}
-                  />
-                )}
+              <Match when={x.session()}>
+                <Show when={x.selectionKey()} keyed>
+                  {(key) =>
+                    key && (
+                      <SessionView
+                        session={x.session()!}
+                        workflow={workflows().get(x.session()!.sessionId)}
+                        onOpenSession={x.open}
+                      />
+                    )
+                  }
+                </Show>
               </Match>
               <Match when={true}>
-                <div class={ui.empty}>Select a session from the sidebar to inspect</div>
+                <div class={ui.empty}>Loading session…</div>
               </Match>
             </Switch>
           </div>
         </main>
       </div>
-    </div>
+    </>
   );
 }
-
-export default App;
+export default function App() {
+  const inspector = buildInspector();
+  return (
+    <Inspector value={inspector}>
+      <div class={s.window + " inspector"}>
+        <Body />
+      </div>
+    </Inspector>
+  );
+}

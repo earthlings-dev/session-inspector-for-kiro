@@ -72,7 +72,7 @@ dependencies = [
  "chrono",
  "dirs",
  "log",
- "parking_lot",
+ "parking_lot 0.13.0",
  "rusqlite",
  "serde",
  "serde_json",
@@ -169,9 +169,9 @@ dependencies = [
 
 [[package]]
 name = "block-buffer"
-version = "0.12.2"
+version = "0.12.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b0f73270c90b44a606fe795a9343b4dcdde2ba004e100a2657480afc6c70dfd7"
+checksum = "43e7eabd7bc4da18c621ff9b7b3c6709f373bc4894616cdc37a72d4cf98b5e88"
 dependencies = [
  "hybrid-array",
 ]
@@ -308,9 +308,9 @@ dependencies = [
 
 [[package]]
 name = "cc"
-version = "1.14.0"
+version = "1.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e2c83b047f9bcb5587644e37662f4d130495e397921920a78a9f7508bb9f9fc9"
+checksum = "6bcc41d6ea6a5a81790848dd0b869637a838ca83a3947105d9d9e415cb25f915"
 dependencies = [
  "find-msvc-tools",
  "shlex",
@@ -1755,9 +1755,9 @@ dependencies = [
 
 [[package]]
 name = "libc"
-version = "0.2.191"
+version = "0.2.192"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
+checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 
 [[package]]
 name = "libdbus-sys"
@@ -1822,6 +1822,15 @@ name = "lock_api"
 version = "0.4.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "224399e74b87b5f3557511d98dff8b14089b3dadafcab6bb93eab67d3aace965"
+dependencies = [
+ "scopeguard",
+]
+
+[[package]]
+name = "lock_api"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "65d91b22da179613dcf4d6ec8349563f52a363f6849e03b00dd0a185ec4a59af"
 dependencies = [
  "scopeguard",
 ]
@@ -2252,9 +2261,9 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
 name = "openssl"
-version = "0.10.82"
+version = "0.10.83"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4de8111e94a56adca7ebfe6c365b6d42f99deb69b74b6becacd4204e2f193aa2"
+checksum = "5afbb421262f92493420c49d81f59a59357241666f42859ed77403785685df51"
 dependencies = [
  "bitflags",
  "cfg-if",
@@ -2283,9 +2292,9 @@ checksum = "7e036b411754132fd6b74e94b74e9a13c5cf606fa93d1885c35860d3060820b1"
 
 [[package]]
 name = "openssl-sys"
-version = "0.9.118"
+version = "0.9.119"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "19c413d6ec9ebaf5e1c829d355cb3e9f783778d700f135be0921d52fce3c60ae"
+checksum = "22848cd05d6e4ca75458b03a9723dfec6c9d8827032e53a0d1dc32f2a6e06608"
 dependencies = [
  "cc",
  "libc",
@@ -2348,8 +2357,18 @@ version = "0.12.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "93857453250e3077bd71ff98b6a65ea6621a19bb0f559a85248955ac12c45a1a"
 dependencies = [
- "lock_api",
- "parking_lot_core",
+ "lock_api 0.4.14",
+ "parking_lot_core 0.9.12",
+]
+
+[[package]]
+name = "parking_lot"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a9cf937ca4e1d0b7578784559063422fc39ae7c5a00f02471f2614d5486fd226"
+dependencies = [
+ "lock_api 0.5.0",
+ "parking_lot_core 0.10.0",
 ]
 
 [[package]]
@@ -2360,7 +2379,19 @@ checksum = "2621685985a2ebf1c516881c026032ac7deafcda1a2c9b7850dc81e3dfcb64c1"
 dependencies = [
  "cfg-if",
  "libc",
- "redox_syscall",
+ "redox_syscall 0.5.18",
+ "smallvec",
+ "windows-link 0.2.1",
+]
+
+[[package]]
+name = "parking_lot_core"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9cfff060068cc18aa7815010fcaf80c68c7fb9e85fc7f5c0f9bf142c21d19826"
+dependencies = [
+ "libc",
+ "redox_syscall 0.9.5",
  "smallvec",
  "windows-link 0.2.1",
 ]
@@ -2546,6 +2577,15 @@ name = "redox_syscall"
 version = "0.5.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ed2bf2547551a7053d6fdfafda3f938979645c44812fbfcda098faae3f1a362d"
+dependencies = [
+ "bitflags",
+]
+
+[[package]]
+name = "redox_syscall"
+version = "0.9.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "580c875845b41ecb1564ad1ae4703044cef774145e3d7a94dc2b3fa7c97868fd"
 dependencies = [
  "bitflags",
 ]
@@ -2975,9 +3015,9 @@ checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 
 [[package]]
 name = "smallvec"
-version = "1.16.6"
+version = "1.16.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
+checksum = "a45c9b37f353e2af7d6d19bee9af91fb0c46dec0cdf92fa014e882ee916cb56b"
 
 [[package]]
 name = "socket2"
@@ -3044,7 +3084,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ffa8a5dbe8b3f0bbe29d4c3225daafaeead63afdc1b65fc4c01a1384166038e6"
 dependencies = [
  "new_debug_unreachable",
- "parking_lot",
+ "parking_lot 0.12.5",
  "phf_shared",
  "precomputed-hash",
 ]
@@ -3196,7 +3236,7 @@ dependencies = [
  "objc2-app-kit",
  "objc2-foundation",
  "objc2-ui-kit",
- "parking_lot",
+ "parking_lot 0.12.5",
  "percent-encoding",
  "raw-window-handle",
  "tao-macros",
@@ -3239,7 +3279,7 @@ checksum = "adb6935a6f5c20170eeceb1a3835a49e12e19d792f6dd344ccc76a985ca5a6ca"
 [[package]]
 name = "tauri"
 version = "2.13.1"
-source = "git+https://github.com/tauri-apps/tauri?branch=dev#33b8fbe6987ea639abd14fdb54758c4940defe3b"
+source = "git+https://github.com/tauri-apps/tauri?branch=dev#edad2989b721ac75f11c73a6a5447f5299915899"
 dependencies = [
  "anyhow",
  "bytes",
@@ -3290,7 +3330,7 @@ dependencies = [
 [[package]]
 name = "tauri-build"
 version = "2.8.1"
-source = "git+https://github.com/tauri-apps/tauri?branch=dev#33b8fbe6987ea639abd14fdb54758c4940defe3b"
+source = "git+https://github.com/tauri-apps/tauri?branch=dev#edad2989b721ac75f11c73a6a5447f5299915899"
 dependencies = [
  "anyhow",
  "cargo_toml",
@@ -3309,7 +3349,7 @@ dependencies = [
 [[package]]
 name = "tauri-codegen"
 version = "2.8.1"
-source = "git+https://github.com/tauri-apps/tauri?branch=dev#33b8fbe6987ea639abd14fdb54758c4940defe3b"
+source = "git+https://github.com/tauri-apps/tauri?branch=dev#edad2989b721ac75f11c73a6a5447f5299915899"
 dependencies = [
  "base64 0.23.1",
  "brotli",
@@ -3332,7 +3372,7 @@ dependencies = [
 [[package]]
 name = "tauri-macros"
 version = "2.8.1"
-source = "git+https://github.com/tauri-apps/tauri?branch=dev#33b8fbe6987ea639abd14fdb54758c4940defe3b"
+source = "git+https://github.com/tauri-apps/tauri?branch=dev#edad2989b721ac75f11c73a6a5447f5299915899"
 dependencies = [
  "heck",
  "proc-macro2",
@@ -3345,7 +3385,7 @@ dependencies = [
 [[package]]
 name = "tauri-plugin"
 version = "2.8.1"
-source = "git+https://github.com/tauri-apps/tauri?branch=dev#33b8fbe6987ea639abd14fdb54758c4940defe3b"
+source = "git+https://github.com/tauri-apps/tauri?branch=dev#edad2989b721ac75f11c73a6a5447f5299915899"
 dependencies = [
  "anyhow",
  "glob",
@@ -3421,7 +3461,7 @@ dependencies = [
 [[package]]
 name = "tauri-runtime"
 version = "2.13.1"
-source = "git+https://github.com/tauri-apps/tauri?branch=dev#33b8fbe6987ea639abd14fdb54758c4940defe3b"
+source = "git+https://github.com/tauri-apps/tauri?branch=dev#edad2989b721ac75f11c73a6a5447f5299915899"
 dependencies = [
  "cookie",
  "dpi",
@@ -3445,7 +3485,7 @@ dependencies = [
 [[package]]
 name = "tauri-runtime-wry"
 version = "2.14.0"
-source = "git+https://github.com/tauri-apps/tauri?branch=dev#33b8fbe6987ea639abd14fdb54758c4940defe3b"
+source = "git+https://github.com/tauri-apps/tauri?branch=dev#edad2989b721ac75f11c73a6a5447f5299915899"
 dependencies = [
  "gtk",
  "http",
@@ -3468,7 +3508,7 @@ dependencies = [
 [[package]]
 name = "tauri-utils"
 version = "2.11.1"
-source = "git+https://github.com/tauri-apps/tauri?branch=dev#33b8fbe6987ea639abd14fdb54758c4940defe3b"
+source = "git+https://github.com/tauri-apps/tauri?branch=dev#edad2989b721ac75f11c73a6a5447f5299915899"
 dependencies = [
  "anyhow",
  "brotli",

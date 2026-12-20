@@ -1,25 +1,125 @@
 //! Tauri commands exposed to the desktop views.
 
+use std::io;
+
+use serde_json::Value;
+use serde_json::json;
+
+use crate::backend::analysis::Selection;
 use crate::backend::analysis::Window;
 use crate::backend::analysis::orchestrator;
 use crate::backend::analysis::store::AnalysisRecord;
 use crate::backend::parallel::blocking;
+use crate::backend::parallel::map;
 use crate::backend::search::IndexStats;
 use crate::backend::search::SearchFilters;
+use crate::backend::search::SearchHit;
 use crate::backend::search::SearchResults;
+use crate::backend::search::Snippet;
 use crate::backend::search::db;
 use crate::backend::search::indexer;
 use crate::backend::search::query;
 use crate::backend::sessions::catalog;
+use crate::backend::sessions::cli::CliSessionMeta;
 use crate::backend::sessions::cli::get_cli_session;
 use crate::backend::sessions::cli::get_subagent_trace;
 use crate::backend::sessions::dashboard::compute_dashboard;
 use crate::backend::sessions::ide::get_ide_session;
+use crate::backend::sessions::live;
 use crate::backend::sessions::paths;
 use crate::backend::sessions::types::DashboardData;
 use crate::backend::sessions::types::SessionDetail;
 use crate::backend::sessions::types::Source;
 use crate::backend::sessions::types::Workspace;
+
+/// Return the changed session metrics and the current project list together.
+#[allow(
+  clippy::single_call_fn,
+  reason = "Tauri supplies the inspect_changes arguments through its generated handler."
+)]
+#[tauri::command]
+pub(super) async fn inspect_changes(revision: u64, force: bool) -> Result<Option<live::Revision>, String> {
+  blocking(move || live::WATCH.lock().poll(&paths::resolve(), revision, force)).await
+}
+
+/// Native operations available to the titlebar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WindowOperation<'a> {
+  /// Hide the system titlebar.
+  Integrate,
+  /// Start moving the window.
+  Drag,
+  /// Minimize the window.
+  Minimize,
+  /// Maximize the window.
+  Maximize,
+  /// Return to the previous window size.
+  Restore,
+  /// Request a close through the native event handler.
+  Close,
+  /// Start resizing from the named edge.
+  Resize(&'a str),
+}
+
+/// Read the current window state before toggling and after each operation except close.
+#[allow(
+  clippy::single_call_fn,
+  reason = "The titlebar tests exercise window operations without opening a desktop window."
+)]
+fn dispatch_window_action<'a>(
+  action: &'a str,
+  maximized: impl Fn() -> tauri::Result<bool>,
+  apply: impl FnOnce(WindowOperation<'a>) -> tauri::Result<()>,
+) -> tauri::Result<bool> {
+  let operation = match action {
+    "integrate" => WindowOperation::Integrate,
+    "drag" => WindowOperation::Drag,
+    "minimize" => WindowOperation::Minimize,
+    "maximize" => {
+      if maximized()? {
+        WindowOperation::Restore
+      } else {
+        WindowOperation::Maximize
+      }
+    }
+    "close" => {
+      apply(WindowOperation::Close)?;
+      return Ok(false);
+    }
+    "status" => return maximized(),
+    _ => WindowOperation::Resize(
+      action
+        .strip_prefix("resize-")
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Unknown window action"))?,
+    ),
+  };
+  apply(operation)?;
+  maximized()
+}
+
+/// Limit desktop window actions to the calling window.
+#[allow(
+  clippy::single_call_fn,
+  clippy::needless_pass_by_value,
+  reason = "Tauri supplies the window_action arguments through its generated handler."
+)]
+#[tauri::command]
+pub(super) fn window_action(window: tauri::Window, action: &str) -> Result<bool, String> {
+  dispatch_window_action(
+    action,
+    || window.is_maximized(),
+    |operation| match operation {
+      WindowOperation::Integrate => window.set_decorations(false),
+      WindowOperation::Drag => window.start_dragging(),
+      WindowOperation::Minimize => window.minimize(),
+      WindowOperation::Maximize => window.maximize(),
+      WindowOperation::Restore => window.unmaximize(),
+      WindowOperation::Close => window.close(),
+      WindowOperation::Resize(edge) => window.start_resize_dragging(serde_json::from_value(Value::String(edge.to_owned()))?),
+    },
+  )
+  .map_err(|error| error.to_string())
+}
 
 /// List both legacy and unified workspaces in the sidebar.
 #[allow(
@@ -120,10 +220,21 @@ pub(super) async fn get_workspace_dashboard(path: String, source: Option<String>
   reason = "The desktop invokes run_analysis asynchronously and expects a stored report record."
 )]
 #[tauri::command]
-pub(super) async fn run_analysis(window: String, voice: Option<String>, cli_path: Option<String>) -> Result<AnalysisRecord, String> {
+pub(super) async fn run_analysis(
+  window: String,
+  voice: Option<String>,
+  cli_path: Option<String>,
+  selection: Option<Selection>,
+) -> Result<AnalysisRecord, String> {
+  if let Some(scope) = selection {
+    return blocking(move || orchestrator::selected(&scope, voice.as_deref(), cli_path.as_deref())).await;
+  }
   let win = Window::parse(&window).ok_or_else(|| format!("invalid window: {window} (use day|week|month)"))?;
   blocking(move || orchestrator::run(win, voice.as_deref(), cli_path.as_deref())).await
 }
+
+/// Session IDs and an inclusive start and exclusive end in milliseconds.
+pub(super) type SearchScope = (Vec<String>, [i64; 2]);
 
 /// Free-text search across indexed sessions. Results are grouped per session
 /// with highlighted snippets and ranked by BM25. Sessions deleted from disk
@@ -135,6 +246,8 @@ pub(super) async fn run_analysis(window: String, voice: Option<String>, cli_path
 #[tauri::command]
 pub(super) async fn search_sessions(
   query: String,
+  scope: Option<SearchScope>,
+  role: Option<String>,
   source: Option<String>,
   workspace_path: Option<String>,
   limit: Option<u32>,
@@ -142,6 +255,12 @@ pub(super) async fn search_sessions(
 ) -> Result<SearchResults, String> {
   blocking(move || {
     let filters = SearchFilters {
+      interval: scope.as_ref().map(|pair| pair.1),
+      ids: scope
+        .map(|pair| serde_json::to_string(&pair.0))
+        .transpose()
+        .map_err(|error| error.to_string())?,
+      role,
       source,
       workspace_path,
     };
@@ -169,6 +288,154 @@ pub(super) async fn reindex_sessions(app: tauri::AppHandle, full: Option<bool>) 
 #[tauri::command]
 pub(super) async fn search_index_stats() -> Result<IndexStats, String> {
   blocking(|| query::index_stats(&db::open()?)).await
+}
+
+/// Keep only the first three matching operation names.
+#[allow(
+  clippy::single_call_fn,
+  reason = "Tool search never copies argument text into a result."
+)]
+fn tool_matches(session: &SessionDetail, selection: &Selection, fallback: i64, term: &str) -> Option<(Vec<Snippet>, u32)> {
+  let mut snippets = Vec::new();
+  let mut count = 0_u32;
+  for (position, msg) in session.history.iter().enumerate() {
+    if !(selection.from..selection.to).contains(&msg.at.unwrap_or(fallback)) {
+      continue;
+    }
+    for action in &msg.actions {
+      let name = action.raw_tool_name.as_ref().unwrap_or(&action.kind);
+      if !(name.to_lowercase().contains(term)
+        || action
+          .input
+          .as_ref()
+          .is_some_and(|input| input.to_string().to_lowercase().contains(term)))
+      {
+        continue;
+      }
+      count = count.saturating_add(1);
+      if snippets.len() < 3 {
+        snippets.push(Snippet {
+          position: i64::try_from(position).ok()?,
+          role:     "tool".into(),
+          text:     name.clone(),
+        });
+      }
+    }
+  }
+
+  Some((snippets, count))
+}
+
+/// Inspect selected tool calls on demand without copying arguments into the search database.
+#[allow(
+  clippy::single_call_fn,
+  reason = "Tauri supplies the search_tools arguments through its generated handler."
+)]
+#[tauri::command]
+pub(super) async fn search_tools(query: String, selection: Selection, limit: usize, offset: usize) -> Result<SearchResults, String> {
+  blocking(move || {
+    let paths = paths::resolve();
+    let term = query.trim().to_lowercase();
+    if term.is_empty() {
+      return Ok(SearchResults::default());
+    }
+    let pairs: Vec<_> = selection.sessions.iter().collect();
+    let matches = map(&pairs, |pair| {
+      let (id, workspace) = *pair;
+      let snapshot = catalog::get(&paths);
+      let session = live::detail(&paths, &snapshot, workspace, id).ok()?;
+      let fallback = snapshot.find(id).map_or(session.facts.created, CliSessionMeta::activity);
+      let (snippets, count) = tool_matches(&session, &selection, fallback, &term)?;
+      (!snippets.is_empty()).then(|| SearchHit {
+        session_id: id.clone(),
+        workspace_id: workspace.clone(),
+        workspace_path: session.workspace_path,
+        source: session.source.as_str().into(),
+        title: session.title,
+        model: session.model,
+        date: fallback,
+        on_disk: true,
+        score: 0.0,
+        match_count: count,
+        snippets,
+      })
+    });
+    let total = u32::try_from(matches.iter().flatten().count()).unwrap_or(u32::MAX);
+    Ok(SearchResults {
+      total,
+      query,
+      hits: matches.into_iter().flatten().skip(offset).take(limit.min(100)).collect(),
+    })
+  })
+  .await
+}
+
+/// Archived text remains searchable without a live session file.
+#[allow(
+  clippy::single_call_fn,
+  reason = "Tauri supplies the archived_sessions arguments through its generated handler."
+)]
+#[tauri::command]
+pub(super) async fn archived_sessions() -> Result<Vec<Value>, String> {
+  blocking(|| {
+    let conn = db::open()?;
+    let mut statement = conn
+      .prepare("SELECT session_id,workspace_id,workspace_path,title,source,model,date,message_count FROM sessions WHERE on_disk=0")
+      .map_err(|error| error.to_string())?;
+    statement
+      .query_map([], |row| {
+        Ok(json!({
+          "id":row.get::<_,String>(0)?,"workspaceId":row.get::<_,Option<String>>(1)?.unwrap_or_default(),
+          "path":row.get::<_,Option<String>>(2)?.unwrap_or_default(),"title":row.get::<_,Option<String>>(3)?.unwrap_or_default(),
+          "source":row.get::<_,String>(4)?,"model":row.get::<_,Option<String>>(5)?.unwrap_or_default(),
+          "date":row.get::<_,Option<i64>>(6)?.unwrap_or_default(),"messageCount":row.get::<_,i64>(7)?
+        }))
+      })
+      .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
+      .map_err(|error| error.to_string())
+  })
+  .await
+}
+
+#[cfg(test)]
+mod titlebar_tests {
+  use std::cell::Cell;
+
+  use super::*;
+  use crate::backend::test_support::TestResult;
+  use crate::backend::test_support::equal;
+
+  #[test]
+  fn titlebar_actions_apply_once_and_report_the_resulting_window_state() -> TestResult {
+    let maximized = Cell::new(false);
+    let closed = Cell::new(false);
+    let status = || {
+      if closed.get() {
+        return Err(io::Error::other("read a closed window").into());
+      }
+      Ok(maximized.get())
+    };
+    for (name, expected, state) in [
+      ("integrate", Some(WindowOperation::Integrate), false),
+      ("drag", Some(WindowOperation::Drag), false),
+      ("resize-NorthWest", Some(WindowOperation::Resize("NorthWest")), false),
+      ("maximize", Some(WindowOperation::Maximize), true),
+      ("status", None, true),
+      ("maximize", Some(WindowOperation::Restore), false),
+      ("minimize", Some(WindowOperation::Minimize), false),
+      ("close", Some(WindowOperation::Close), false),
+    ] {
+      let mut applied = None;
+      let result = dispatch_window_action(name, status, |operation| {
+        applied = Some(operation);
+        closed.set(operation == WindowOperation::Close);
+        maximized.set(operation == WindowOperation::Maximize);
+        Ok(())
+      })?;
+      equal((name, applied, result), (name, expected, state))?;
+    }
+    equal(dispatch_window_action("unknown", || Ok(true), |_| Ok(())).is_err(), true)
+  }
 }
 
 #[cfg(unix)]
@@ -233,6 +500,56 @@ mod tests {
   }
 
   #[test]
+  fn tool_search_counts_all_matches_but_returns_only_three_names_in_scope() -> TestResult {
+    in_test_home(|_| {
+      let locations = paths::resolve();
+      write_ide(&locations, "project", 100, &json!({"sessionId":"quiet","history":[]}))?;
+      let directory = locations.cli_v3_sessions_dir.join("ws/sess_calls");
+      write_unified(&directory, &json!({"id":"sess_calls","workspacePaths":["/proj"]}), &[])?;
+      let records = [
+        (9, "FindEarly", ""),
+        (10, "FindFile", ""),
+        (12, "shell", "private FIND argument"),
+        (13, "skip", "no match"),
+        (14, "FindLine", ""),
+        (16, "findMore", "find"),
+        (20, "FindLate", ""),
+      ]
+      .map(|(timestamp, name, argument)| {
+        json!({
+          "timestamp":timestamp,
+          "payload":{"type":"tool_call","executionId":name,"toolName":name,"args":{"command":argument}}
+        })
+        .to_string()
+      });
+      fs::write(directory.join("messages.jsonl"), records.join("\n"))?;
+      let selection = Selection {
+        from:     10,
+        to:       20,
+        label:    "Sample".into(),
+        sessions: [
+          ("sess_calls".into(), "unified:L3Byb2o".into()),
+          ("quiet".into(), "ide:project".into()),
+        ]
+        .into(),
+      };
+      let results = block_on(search_tools("  FiNd ".into(), selection, 10, 0))?;
+      let [ref hit] = *results.hits.as_slice() else {
+        return Err("expected only the session with matching calls".into());
+      };
+      equal((results.total, hit.session_id.as_str(), hit.match_count), (1, "sess_calls", 4))?;
+      equal(
+        hit
+          .snippets
+          .iter()
+          .map(|snippet| (snippet.position, snippet.role.as_str(), snippet.text.as_str()))
+          .collect::<Vec<_>>(),
+        [(1, "tool", "FindFile"), (2, "tool", "shell"), (4, "tool", "FindLine")],
+      )
+    })
+  }
+
+  #[test]
   fn search_commands_report_the_indexed_transcript_across_connections() -> TestResult {
     in_test_home(|_| {
       let locations = paths::resolve();
@@ -251,6 +568,8 @@ mod tests {
       equal(stats.last_indexed_at, updated.last_indexed_at)?;
       let matches = block_on(search_sessions(
         "needle".into(),
+        None,
+        None,
         Some("unified".into()),
         Some("/proj".into()),
         None,

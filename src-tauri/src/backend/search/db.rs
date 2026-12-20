@@ -78,6 +78,12 @@ fn migrate(conn: &Connection) -> Result<(), String> {
 
         CREATE INDEX IF NOT EXISTS idx_sessions_source ON sessions(source);
         CREATE INDEX IF NOT EXISTS idx_sessions_workspace ON sessions(workspace_path);
+        CREATE TABLE IF NOT EXISTS message_times (
+          session_id TEXT NOT NULL,
+          msg_index INTEGER NOT NULL,
+          recorded_at INTEGER NOT NULL,
+          PRIMARY KEY(session_id,msg_index)
+        ) WITHOUT ROWID;
 
         -- Incremental bookkeeping per session's primary file. For JSONL-backed
         -- CLI sources, `byte_offset` tracks how many bytes of complete lines

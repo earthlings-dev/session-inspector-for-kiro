@@ -1,10 +1,6 @@
 import { globalStyle, style } from "@vanilla-extract/css";
 import { caption, ellipsis, mono, prose, row, stack, surface, tint, tone } from "./theme";
 
-export const toolbar = style({ ...row, flexWrap: "wrap", justifyContent: "space-between" });
-export const controls = style({ ...row, ...caption, flexWrap: "wrap" });
-export const query = style({ ...row, position: "relative" });
-export const indicator = style({ position: "absolute", right: 12, color: tone.muted });
 export const results = style({ ...stack, gap: 10 });
 export const hit = style({
   ...surface,

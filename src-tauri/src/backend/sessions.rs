@@ -5,6 +5,8 @@ pub(super) mod cli;
 pub(super) mod dashboard;
 mod exec_cache;
 pub(super) mod ide;
+pub(super) mod insights;
+pub(super) mod live;
 pub(super) mod paths;
 pub(super) mod types;
 mod util;

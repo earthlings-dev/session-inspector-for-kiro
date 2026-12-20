@@ -205,6 +205,8 @@ fn desktop() -> tauri::Result<()> {
     })
     .invoke_handler(tauri::generate_handler![
       commands::list_workspaces,
+      commands::inspect_changes,
+      commands::window_action,
       commands::get_session_detail,
       commands::get_subagent_session,
       commands::get_dashboard,
@@ -215,8 +217,10 @@ fn desktop() -> tauri::Result<()> {
       analysis::store::open_analysis,
       analysis::store::delete_analysis,
       commands::search_sessions,
+      commands::search_tools,
       commands::reindex_sessions,
       commands::search_index_stats,
+      commands::archived_sessions,
     ]);
   let app = builder.build(context)?;
 

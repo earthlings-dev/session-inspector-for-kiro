@@ -8,6 +8,7 @@ use std::iter::once;
 
 use chrono::DateTime;
 use chrono::Utc;
+use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Value;
 
@@ -20,9 +21,87 @@ use crate::backend::sessions::catalog;
 use crate::backend::sessions::cli::get_cli_session;
 use crate::backend::sessions::count;
 use crate::backend::sessions::ide::get_ide_session;
+use crate::backend::sessions::live;
 use crate::backend::sessions::paths::Paths;
 use crate::backend::sessions::types::Action;
 use crate::backend::sessions::types::SessionDetail;
+
+/// The desktop freezes the allowed workspace and session pairs when the user starts a report.
+#[derive(Debug, Serialize, Deserialize)]
+pub(super) struct Selection {
+  /// Inclusive start time.
+  pub from:     i64,
+  /// Exclusive end time.
+  pub to:       i64,
+  /// Display name of the reporting period.
+  pub label:    String,
+  /// Original workspace and session identities.
+  pub sessions: BTreeMap<String, String>,
+}
+
+impl Selection {
+  /// Apply the same scope to both aggregate tools and direct prompt requests.
+  pub(super) fn read(&self, paths: &Paths, id: &str) -> Result<SessionDetail, String> {
+    let workspace = self.sessions.get(id).ok_or("Session outside this analysis")?;
+    let snapshot = catalog::get(paths);
+    let mut detail = live::detail(paths, &snapshot, workspace, id)?;
+    let activity = snapshot
+      .find(id)
+      .map_or(detail.facts.created, super::sessions::cli::CliSessionMeta::activity);
+    let includes = |time: Option<i64>| (self.from..self.to).contains(&time.unwrap_or(activity));
+    detail.facts.samples.retain(|sample| includes(sample.at));
+    detail.history.retain(|msg| includes(msg.at));
+    detail.total_cost = detail.facts.samples.iter().filter_map(|sample| sample.credits).sum();
+    detail.duration_ms = Some(
+      detail
+        .facts
+        .samples
+        .iter()
+        .filter_map(|sample| sample.duration_ms)
+        .fold(0_i64, i64::saturating_add),
+    );
+    detail.message_count = detail.history.len();
+    detail.context_usage = detail
+      .facts
+      .samples
+      .iter()
+      .rev()
+      .find_map(|sample| sample.context)
+      .unwrap_or_default();
+    Ok(detail)
+  }
+
+  /// Scope local calculations before giving the analyst any summary.
+  pub(super) fn stats(&self, paths: &Paths) -> Vec<SessionStats> {
+    let ids: Vec<_> = self.sessions.keys().collect();
+    parallel::map(&ids, |id| {
+      let detail = self.read(paths, id).ok()?;
+      let at = detail
+        .facts
+        .samples
+        .iter()
+        .filter_map(|sample| sample.at)
+        .max()
+        .unwrap_or(detail.facts.created);
+      Some(SessionStats::summarize(&detail, at))
+    })
+    .into_iter()
+    .flatten()
+    .collect()
+  }
+
+  /// Keep the seed and MCP overview on the same interval.
+  pub(super) fn overview(&self, paths: &Paths) -> Overview {
+    let overview = Overview {
+      window: self.label.clone(),
+      from: iso(self.from),
+      to: iso(self.to),
+      total_sessions: count(self.sessions.len()),
+      ..Overview::default()
+    };
+    combine(overview, self.stats(paths).into_iter())
+  }
+}
 
 /// Rolling period selected in the desktop app or on the command line.
 #[derive(Debug, Clone, Copy)]
@@ -111,7 +190,7 @@ fn located_since(snapshot: &catalog::Catalog, cutoff: i64) -> Vec<Located<'_>> {
 }
 
 /// Read the transcript using the format selected during the header scan.
-fn summarize(paths: &Paths, snapshot: &catalog::Catalog, headers: &[Located<'_>]) -> impl Iterator<Item = Option<(SessionStats, String)>> {
+fn summarize(paths: &Paths, snapshot: &catalog::Catalog, headers: &[Located<'_>]) -> impl Iterator<Item = Option<SessionStats>> {
   let (groups, tail) = headers.as_chunks::<512>();
   groups
     .iter()
@@ -126,14 +205,14 @@ fn summarize(paths: &Paths, snapshot: &catalog::Catalog, headers: &[Located<'_>]
             |directory| get_ide_session(paths, directory, header.session_id),
           )
           .ok()?;
-        Some((SessionStats::summarize(&detail, header.activity), detail.autonomy_mode))
+        Some(SessionStats::summarize(&detail, header.activity))
       })
     })
 }
 
 /// Coarse action outcome shared by all storage formats.
 #[derive(Debug, PartialEq, Eq)]
-enum ToolState {
+pub(super) enum ToolState {
   /// The action finished successfully.
   Success,
   /// Only the category can leave the local process.
@@ -258,7 +337,13 @@ pub(super) struct Overview {
   by_source: BTreeMap<String, SourceCount>,
   /// Sessions per model.
   models: BTreeMap<String, u64>,
-  /// Sessions per agent or supervision mode.
+  /// Sessions by originating agent.
+  agents: BTreeMap<String, u64>,
+  /// Reported tokens across measured sessions.
+  total_tokens: Option<u64>,
+  /// Number of sessions with a reported total.
+  token_sessions: u64,
+  /// Sessions by recorded permission policy.
   autonomy_modes: BTreeMap<String, u64>,
   /// Outcomes by normalized tool name.
   tool_usage: BTreeMap<String, ToolStat>,
@@ -292,6 +377,12 @@ pub(super) struct SessionRow {
   messages:         u64,
   /// Messages submitted by the user.
   user_messages:    u64,
+  /// Agent name separate from permission policy.
+  agent:            String,
+  /// Permission policy in the selected interval.
+  permission:       String,
+  /// Reported tokens in this session.
+  tokens:           Option<u64>,
   /// Session credits.
   cost:             f64,
   /// Elapsed or active time in milliseconds.
@@ -329,9 +420,9 @@ struct ToolCount {
 pub(super) struct SessionStats {
   /// Fields shared with the session list.
   #[serde(flatten)]
-  row:        SessionRow,
+  pub(super) row: SessionRow,
   /// All tool outcomes, including tools outside the top five.
-  tool_usage: BTreeMap<String, ToolStat>,
+  tool_usage:     BTreeMap<String, ToolStat>,
 }
 
 /// Convert both halves of a counter exactly before rounding the combined result to binary64.
@@ -408,6 +499,9 @@ impl SessionStats {
       turns: messages_by("assistant"),
       messages: count(detail.message_count),
       user_messages: messages_by("user"),
+      agent: detail.facts.agent.clone(),
+      permission: detail.facts.mode(),
+      tokens: detail.facts.total_tokens(),
       cost: detail.total_cost,
       duration_ms: detail.duration_ms.unwrap_or_default(),
       context_usage: detail.context_usage,
@@ -431,24 +525,31 @@ pub(super) fn compute_overview(paths: &Paths, window: Window) -> Overview {
   let cutoff = window.cutoff(now);
   let snapshot = catalog::get(paths);
   let headers = located_since(&snapshot, cutoff);
-  let mut overview = Overview {
+  let overview = Overview {
     window: window.as_str().to_owned(),
     from: iso(cutoff),
     to: iso(now),
     total_sessions: count(headers.len()),
     ..Overview::default()
   };
+  combine(overview, summarize(paths, &snapshot, &headers).flatten())
+}
+
+/// Apply the same accounting to CLI windows and desktop selections.
+fn combine(mut overview: Overview, summaries: impl Iterator<Item = SessionStats>) -> Overview {
   let mut days = HashSet::new();
-  let mut samples = Vec::with_capacity(headers.len());
+  let mut samples = Vec::new();
   let mut rows = Vec::new();
-  let summaries = summarize(paths, &snapshot, &headers);
-  for (header, summary) in headers.iter().zip(summaries) {
-    let Some((session_stats, mode)) = summary else { continue };
+  for session_stats in summaries {
     let SessionStats {
       row,
       tool_usage,
     } = session_stats;
-    days.extend([DateTime::<Utc>::from_timestamp_millis(header.activity).map(|timestamp| timestamp.date_naive())]);
+    days.extend(row.date.get(..10).map(str::to_owned));
+    if let Some(tokens) = row.tokens {
+      overview.total_tokens = Some(overview.total_tokens.unwrap_or_default().saturating_add(tokens));
+      overview.token_sessions = overview.token_sessions.saturating_add(1);
+    }
     overview.total_messages = overview.total_messages.saturating_add(row.messages);
     overview.total_turns = overview.total_turns.saturating_add(row.turns);
     overview.total_duration_ms = overview.total_duration_ms.saturating_add(row.duration_ms);
@@ -462,9 +563,8 @@ pub(super) fn compute_overview(paths: &Paths, window: Window) -> Overview {
     if !row.model.is_empty() {
       tally(&mut overview.models, row.model.clone(), 1);
     }
-    if !mode.is_empty() {
-      tally(&mut overview.autonomy_modes, mode, 1);
-    }
+    tally(&mut overview.agents, row.agent.clone(), 1);
+    tally(&mut overview.autonomy_modes, row.permission.clone(), 1);
     for (name, stats) in tool_usage {
       let total = overview.tool_usage.entry(name).or_default();
       total.calls = total.calls.saturating_add(stats.calls);
@@ -509,15 +609,16 @@ pub(super) fn compute_overview(paths: &Paths, window: Window) -> Overview {
 pub(super) fn list_session_rows(paths: &Paths, window: Window) -> Vec<SessionRow> {
   let snapshot = catalog::get(paths);
   let headers = located_since(&snapshot, window.cutoff(Utc::now().timestamp_millis()));
-  let mut rows: Vec<_> = summarize(paths, &snapshot, &headers)
-    .flatten()
-    .map(|(stats, _)| stats.row)
-    .collect();
+  let mut rows: Vec<_> = summarize(paths, &snapshot, &headers).flatten().map(|stats| stats.row).collect();
   rows.sort_by(|left, right| right.date.cmp(&left.date));
   rows
 }
 
 /// Fetch a transcript for MCP requests that supply only a session id.
+#[allow(
+  clippy::single_call_fn,
+  reason = "The unscoped CLI server resolves IDs across all formats."
+)]
 pub(super) fn session_by_id(paths: &Paths, id: &str) -> Result<SessionDetail, String> {
   let snapshot = catalog::get(paths);
   get_cli_session(paths, &snapshot, id)
@@ -671,12 +772,45 @@ mod tests {
     equal(end.signed_duration_since(start).num_milliseconds(), 604_800_000)?;
     equal((report.total_sessions, report.analyzed_sessions), (2, 2))?;
     equal(report.models, BTreeMap::from([("model-a".into(), 1)]))?;
-    equal(report.autonomy_modes, BTreeMap::from([("Review".into(), 1)]))?;
+    equal(report.autonomy_modes, BTreeMap::from([("Unknown".into(), 2)]))?;
     equal(report.error_categories.get("nonzero_exit"), Some(&1))?;
     let [ref notable] = *report.notable_sessions.as_slice() else {
       return Err("only the failing session belongs in the notable list".into());
     };
     equal(notable.id.as_str(), "sess_active")
+  }
+
+  #[test]
+  fn selected_overview_counts_measured_zeroes_and_skips_missing_token_totals() -> TestResult {
+    let paths = session_paths();
+    let mut scope = Selection {
+      from:     1000,
+      to:       2000,
+      label:    "Custom range".into(),
+      sessions: BTreeMap::new(),
+    };
+    for (id, usage) in [
+      ("sess_measured", json!({"inputTokens":72,"outputTokens":8,"cachedInputTokens":10})),
+      ("sess_zero", json!({"totalTokens":0})),
+      ("sess_unknown", Value::Null),
+    ] {
+      write_unified(
+        &paths.cli_v3_sessions_dir.join("ws").join(id),
+        &json!({"id":id,"workspacePaths":["/work"],"createdAt":"1970-01-01T00:00:01Z"}),
+        &[
+          json!({"type":"usage_summary","tokenUsage":usage,"throughput":{"estimatedTokens":90},
+          "promptTurnSummaries":[{"unit":"credit","usage":0.5}]}),
+        ],
+      )?;
+      scope.sessions.extend([(id.into(), "unified:L3dvcms".into())]);
+    }
+    scope.sessions.extend([("sess_removed".into(), "unified:L3dvcms".into())]);
+    let report = scope.overview(&paths);
+    equal((report.total_sessions, report.analyzed_sessions), (4, 3))?;
+    equal((report.total_tokens, report.token_sessions, report.total_cost), (Some(80), 2, 1.5))?;
+    equal(report.window, scope.label)?;
+    equal(DateTime::parse_from_rfc3339(&report.from)?.timestamp_millis(), scope.from)?;
+    equal(DateTime::parse_from_rfc3339(&report.to)?.timestamp_millis(), scope.to)
   }
 
   #[test]

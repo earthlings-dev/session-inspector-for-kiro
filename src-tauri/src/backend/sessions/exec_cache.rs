@@ -50,6 +50,8 @@ struct RawExec {
 /// One charge in the usage summary.
 #[derive(Deserialize)]
 struct RawUsage {
+  /// Explicit meter unit, when present.
+  unit:  Option<String>,
   /// Credits charged for this request.
   usage: Option<f64>,
 }
@@ -87,7 +89,13 @@ impl From<RawExec> for ExecSummary {
       *calls = calls.saturating_add(1);
     }
     Self {
-      cost: raw.usage_summary.into_iter().flatten().filter_map(|charge| charge.usage).sum(),
+      cost: raw
+        .usage_summary
+        .into_iter()
+        .flatten()
+        .filter(|charge| charge.unit.as_deref().is_none_or(super::insights::is_credit))
+        .filter_map(|charge| charge.usage)
+        .sum(),
       start_time,
       active_ms,
       model: raw.input.and_then(|input| input.model).unwrap_or_else(|| "unknown".to_owned()),

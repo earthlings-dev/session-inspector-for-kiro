@@ -16,6 +16,8 @@ use super::accrue;
 use super::catalog;
 use super::count;
 use super::entries;
+use super::insights::Facts;
+use super::insights::credit;
 use super::paths::Paths;
 use super::text_field;
 use super::types::HistoryMsg;
@@ -54,6 +56,8 @@ impl Usage {
 /// Metadata shared by the dashboard, indexer, and transcript readers.
 #[derive(Debug, Clone, Default)]
 pub(in crate::backend) struct CliSessionMeta {
+  /// Header measurements for the desktop timeline.
+  pub(in crate::backend) facts:      Facts,
   /// Id shared by the metadata and trace.
   pub(in crate::backend) session_id: String,
   /// Title from the session file.
@@ -124,12 +128,7 @@ impl CliSessionMeta {
       .pointer("/session_state/conversation_metadata/user_turn_metadatas")
       .and_then(Value::as_array)
       .map_or(&[], Vec::as_slice);
-    let usage = |turn: &Value| {
-      entries(turn, "metering_usage")
-        .iter()
-        .filter_map(|meter| meter.get("value")?.as_f64())
-        .sum::<f64>()
-    };
+    let usage = |turn: &Value| entries(turn, "metering_usage").iter().filter_map(credit).sum::<f64>();
     let charges: Vec<_> = turns.iter().map(usage).collect();
     let created_at = text_field(&record, "created_at").map_or(0, parse_iso_ms);
     let context_usage = record
@@ -143,6 +142,7 @@ impl CliSessionMeta {
       })
       .unwrap_or_default();
     let metadata = Self {
+      facts: Facts::header(&record, created_at),
       session_id: text_field(&record, "session_id").unwrap_or_default().to_owned(),
       title: text_field(&record, "title").unwrap_or_default().to_owned(),
       cwd: text_field(&record, "cwd").unwrap_or_default().to_owned(),
@@ -184,6 +184,7 @@ impl CliSessionMeta {
       text_field(&record, "agentMode").unwrap_or("Supervised")
     };
     let metadata = Self {
+      facts: Facts::header(&record, created_at),
       session_id: text_field(&record, "id")?.to_owned(),
       title: text_field(&record, "title").unwrap_or_default().to_owned(),
       cwd: record
@@ -208,7 +209,8 @@ impl CliSessionMeta {
     *self.usage.get_or_init(|| {
       let Some(dir) = self.v3_dir.as_ref() else { return Usage::default() };
       let mut usage = Usage::default();
-      for event in trace::read_events(&dir.join("messages.jsonl")) {
+      let mut invalid = 0;
+      for event in trace::read_events(&dir.join("messages.jsonl"), &mut invalid) {
         usage.record(event.get("payload").unwrap_or(&Value::Null));
       }
       usage
@@ -225,14 +227,16 @@ impl CliSessionMeta {
   }
 
   /// Join the session header with the parsed messages.
-  fn detail(self, history: Vec<HistoryMsg>, usage: &Usage) -> SessionDetail {
+  fn detail(mut self, history: Vec<HistoryMsg>, usage: &Usage) -> SessionDetail {
+    self.facts.finish(&history);
     let source = Source::for_cli_version(self.version);
     SessionDetail {
       source,
       session_id: self.session_id,
       title: self.title,
       model: self.model,
-      autonomy_mode: self.agent_name,
+      autonomy_mode: self.facts.mode(),
+      facts: self.facts,
       session_type: source.as_str().to_owned(),
       context_usage: usage.context_percent,
       workspace_path: self.cwd,
@@ -253,13 +257,18 @@ pub(in crate::backend) fn get_cli_session(paths: &Paths, snapshot: &catalog::Cat
   if let Some(metadata) = snapshot.find(session_id)
     && let Some(directory) = metadata.v3_dir.as_ref()
   {
-    let (history, usage) = trace::unified_history(&directory.join("messages.jsonl"));
-    return Ok(metadata.clone().detail(history, &usage));
+    let mut header = metadata.clone();
+    let (history, usage) = trace::unified_history(&directory.join("messages.jsonl"), &mut header.facts);
+    return Ok(header.detail(history, &usage));
   }
-  let (metadata, charges) = CliSessionMeta::legacy(&paths.cli_sessions_dir.join(format!("{session_id}.json"))).ok_or("not found")?;
-  let events = trace::read_events(&paths.cli_sessions_dir.join(format!("{session_id}.jsonl")));
+  let (mut metadata, charges) = CliSessionMeta::legacy(&paths.cli_sessions_dir.join(format!("{session_id}.json"))).ok_or("not found")?;
   let usage = metadata.usage();
-  Ok(metadata.detail(trace::legacy_history(events, charges), &usage))
+  let events = trace::read_events(
+    &paths.cli_sessions_dir.join(format!("{session_id}.jsonl")),
+    &mut metadata.facts.unreadable,
+  );
+  let history = trace::legacy_history(events, charges);
+  Ok(metadata.detail(history, &usage))
 }
 
 /// Load a subagent's separate transcript and account only for its own charges.
@@ -286,13 +295,21 @@ pub(in crate::backend) fn get_subagent_trace(paths: &Paths, session_id: &str, su
   if !path.exists() {
     return Err(format!("sub-agent trace not found: {}", path.display()));
   }
-  let (history, _) = trace::unified_history(&path);
+  let mut facts = Facts {
+    agent: metadata.facts.agent.clone(),
+    interaction: metadata.facts.interaction.clone(),
+    permission: "Unknown".to_owned(),
+    ..Facts::default()
+  };
+  let (history, _) = trace::unified_history(&path, &mut facts);
+  facts.finish(&history);
   Ok(SessionDetail {
     source: Source::Unified,
     session_id: sub_session_id.to_owned(),
     title: format!("Sub-agent of {}", metadata.title),
     model: metadata.model.clone(),
-    autonomy_mode: metadata.agent_name.clone(),
+    autonomy_mode: facts.mode(),
+    facts,
     session_type: "unified".to_owned(),
     context_usage: 0.0,
     workspace_path: metadata.cwd.clone(),
@@ -378,7 +395,8 @@ mod tests {
     write_unified(
       &directory,
       &json!({
-        "id":"sess_parent","title":"Parent","agentMode":"Review","createdAt":"1970-01-01T00:00:02Z","lastModifiedAt":"invalid"
+        "id":"sess_parent","title":"Parent","agentName":"reviewer","agentMode":"Review","autopilot":true,
+        "createdAt":"1970-01-01T00:00:02Z","lastModifiedAt":"invalid"
       }),
       &[json!({"type":"usage_summary","promptTurnSummaries":[{"usage":5}]})],
     )?;
@@ -395,7 +413,11 @@ mod tests {
     let child = get_subagent_trace(&paths, "sess_parent", "child")?;
     equal(child.session_id, "child")?;
     equal(child.title, "Sub-agent of Parent")?;
-    equal(child.autonomy_mode, "Review")?;
+    equal(child.facts.agent, "reviewer")?;
+    equal(parent.facts.permission.as_str(), "Accept edits")?;
+    equal(child.facts.permission, "Unknown")?;
+    equal(child.facts.interaction, "Review")?;
+    equal(child.autonomy_mode, "Unknown")?;
     equal(child.message_count, 1)?;
     equal(child.total_cost, 0.75)?;
     equal(
@@ -418,8 +440,8 @@ mod tests {
   #[test]
   fn repeated_execution_charges_once_and_keeps_the_first_tool_result() -> TestResult {
     let records = [
-      json!({"payload": {"type": "tool_call", "executionId": "a", "toolCallId": "call", "toolName": "fs_read"}}),
-      json!({"payload": {"type": "tool_result", "toolCallId": "call", "success": true, "content": "first"}}),
+      json!({"timestamp":100,"payload": {"type": "tool_call", "executionId": "a", "toolCallId": "call", "toolName": "fs_read"}}),
+      json!({"timestamp":180,"payload": {"type": "tool_result", "toolCallId": "call", "success": true, "content": "first", "durationMs":75}}),
       json!({"payload": {"type": "tool_result", "toolCallId": "call", "success": false, "content": "duplicate"}}),
       json!({"payload": {"type": "user", "content": "continue"}}),
       json!({"payload": {"type": "assistant", "executionId": "a", "content": "done"}}),
@@ -435,6 +457,7 @@ mod tests {
       return Err("expected one tool call".into());
     };
     equal(action.state.as_deref(), Some("Success"))?;
+    equal((action.at, action.duration_ms), (Some(100), Some(75)))?;
     equal(action.output.as_ref().and_then(Value::as_str), Some("first"))
   }
 

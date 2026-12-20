@@ -48,7 +48,7 @@ pub(super) fn identity(path: &Path, metadata: &Metadata) -> String {
     .ok()
     .and_then(|stamp| stamp.duration_since(UNIX_EPOCH).ok())
     .map_or(0, |duration| duration.as_nanos());
-  format!("v1:{file_id}:{created}:{}", path.display())
+  format!("v2:{file_id}:{created}:{}", path.display())
 }
 
 /// Check a bounded amount of the prefix rather than rereading a large trace.
@@ -73,7 +73,7 @@ impl Checkpoint {
   /// Older index formats and malformed summaries require a fresh extraction.
   pub(super) fn decode(raw: &str) -> Option<Self> {
     let checkpoint: Self = serde_json::from_str(raw).ok()?;
-    checkpoint.identity.starts_with("v1:").then_some(checkpoint)
+    checkpoint.identity.starts_with("v2:").then_some(checkpoint)
   }
 
   /// Confirm that the complete prefix still ends where the saved cursor says it does.

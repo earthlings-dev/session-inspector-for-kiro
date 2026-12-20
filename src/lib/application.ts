@@ -1,8 +1,7 @@
 import { createContext, createSignal, onSettled, useContext } from "solid-js";
 import type { Update } from "@tauri-apps/plugin-updater";
-import { isDesktop, runAnalysis, type AnalysisRecord } from "./api";
+import { isDesktop, runAnalysis, type AnalysisRecord, type ReportSelection } from "./api";
 
-export type AnalysisWindow = AnalysisRecord["window"];
 export type AnalysisVoice = "default" | "blunt" | "neutral";
 
 function settings() {
@@ -26,20 +25,23 @@ export const message = (error: unknown) => (error instanceof Error ? error.messa
 
 // The job belongs to the app so navigation cannot drop its result or start a second run.
 function analysis(path: () => string) {
-  const [period, setPeriod] = createSignal<AnalysisWindow>("week");
+  const [started, setStarted] = createSignal(0);
+  const [scope, setScope] = createSignal("");
   const [voice, setVoice] = createSignal<AnalysisVoice>("default");
   const [result, setResult] = createSignal<AnalysisRecord | null>(null);
   const [error, setError] = createSignal("");
   const [running, setRunning] = createSignal(false);
   let pending = false;
-  async function run() {
+  async function run(selection: ReportSelection) {
     if (pending) return;
     pending = true;
     setRunning(true);
     setError("");
     setResult(null);
     try {
-      setResult(await runAnalysis(period(), voice(), path() || undefined));
+      setStarted(Date.now());
+      setScope(selection.label);
+      setResult(await runAnalysis(selection, voice(), path() || undefined));
     } catch (cause) {
       setError(message(cause));
     } finally {
@@ -47,7 +49,7 @@ function analysis(path: () => string) {
       setRunning(false);
     }
   }
-  return { period, setPeriod, voice, setVoice, result, error, running, run };
+  return { started, scope, voice, setVoice, result, error, running, run };
 }
 
 type UpdateStatus = "idle" | "checking" | "available" | "uptodate" | "downloading" | "installing" | "error";

@@ -8,6 +8,8 @@ use serde::Serializer;
 use serde::ser::SerializeStruct as _;
 use serde_json::Value;
 
+use super::insights::Facts;
+
 /// The session format determines the source shown in the sidebar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -130,6 +132,10 @@ pub(super) struct WorkflowNode {
 #[derive(Debug, Clone, Serialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub(in crate::backend) struct Action {
+  /// Time when the call started.
+  pub at:             Option<i64>,
+  /// Measured time to the matching result.
+  pub duration_ms:    Option<i64>,
   /// Normalized category shared by the CLI and IDE.
   #[serde(rename = "actionType")]
   pub kind:           String,
@@ -179,6 +185,8 @@ pub(super) enum BlockOrder {
 /// One turn with flattened content for search and ordered blocks for display.
 #[derive(Debug, Clone, Default)]
 pub(in crate::backend) struct HistoryMsg {
+  /// First event time in Unix milliseconds.
+  pub(in crate::backend) at:      Option<i64>,
   /// Speaker in the transcript.
   pub(in crate::backend) role:    String,
   /// Text fragments joined by newlines.
@@ -188,7 +196,7 @@ pub(in crate::backend) struct HistoryMsg {
   /// Tool calls for analysis and search.
   pub(in crate::backend) actions: Vec<Action>,
   /// Credits charged for this turn.
-  pub(super) cost:                f64,
+  pub(in crate::backend) cost:    f64,
   /// Serialization resolves these references after all results have arrived.
   pub(super) block_order:         Vec<BlockOrder>,
 }
@@ -240,7 +248,8 @@ impl Serialize for HistoryMsg {
         }),
       })
       .collect();
-    let mut turn = serializer.serialize_struct("HistoryMsg", if self.execution_id.is_some() { 6 } else { 5 })?;
+    let mut turn = serializer.serialize_struct("HistoryMsg", if self.execution_id.is_some() { 7 } else { 6 })?;
+    turn.serialize_field("at", &self.at)?;
     turn.serialize_field("role", &self.role)?;
     turn.serialize_field("content", &self.content)?;
     if let Some(ref id) = self.execution_id {
@@ -257,6 +266,8 @@ impl Serialize for HistoryMsg {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(in crate::backend) struct SessionDetail {
+  /// Measurements and recorded provenance without transcript contents.
+  pub facts:          Facts,
   /// Storage format of the transcript.
   pub source:         Source,
   /// Key shared with the sidebar and search index.
@@ -265,7 +276,7 @@ pub(in crate::backend) struct SessionDetail {
   pub title:          String,
   /// Model used by the assistant.
   pub model:          String,
-  /// Kiro's agent or permission mode.
+  /// Permission policy recorded for this session.
   pub autonomy_mode:  String,
   /// Interaction mode reported by Kiro.
   pub session_type:   String,

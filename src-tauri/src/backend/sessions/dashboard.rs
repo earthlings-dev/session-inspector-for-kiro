@@ -161,7 +161,7 @@ impl Dashboard {
       session.updated_at
     };
     self.session(source, created);
-    self.modes(&session.model, source.as_str(), &session.agent_name);
+    self.modes(&session.model, source.as_str(), &session.facts.permission);
     self.usage(source, updated, usage.turn_count, usage.total_cost, &session.model, None);
     let name = session
       .cwd
@@ -211,7 +211,7 @@ pub(in crate::backend) fn compute_dashboard(paths: &Paths, filter_path: Option<&
         Some((
           session_model(&body).unwrap_or("unknown").to_owned(),
           text_field(&body, "sessionType").unwrap_or("unknown").to_owned(),
-          text_field(&body, "autonomyMode").unwrap_or("unknown").to_owned(),
+          super::insights::Facts::header(&body, header.date).permission,
         ))
       });
       let root = paths.global_storage.join(sha256_hex_prefix(&ws.path, 32));

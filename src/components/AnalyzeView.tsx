@@ -9,16 +9,14 @@ import {
 } from "@lucide/solid";
 import { createSignal, Show } from "solid-js";
 import { isDesktop, openAnalysis } from "../lib/api";
-import { useApplication, message, type AnalysisWindow, type AnalysisVoice } from "../lib/application";
+import { useApplication, message, type AnalysisVoice } from "../lib/application";
 import { AnalysesView } from "./AnalysesView";
 import * as s from "../styles/tools.css.ts";
 import * as ui from "../styles/base.css.ts";
 
-const WINDOWS: { value: AnalysisWindow; label: string; hint: string }[] = [
-  { value: "day", label: "Last Day", hint: "24h" },
-  { value: "week", label: "Last Week", hint: "7d" },
-  { value: "month", label: "Last Month", hint: "30d" },
-];
+import { useInspector } from "../lib/inspector";
+import { rangeLabel, count } from "../lib/scope";
+import { Tools } from "./Dashboard";
 
 const VOICES: { value: AnalysisVoice; label: string }[] = [
   { value: "default", label: "Direct & encouraging" },
@@ -27,6 +25,9 @@ const VOICES: { value: AnalysisVoice; label: string }[] = [
 ];
 
 export function AnalyzeView() {
+  const x = useInspector();
+  const live = () => x.scope().rows.filter((r) => !r.archived);
+  const label = () => rangeLabel(x.scope().range) + " · " + live().length + " sessions";
   const { analysis } = useApplication();
   const [openError, setOpenError] = createSignal("");
   const [opened, setOpened] = createSignal("");
@@ -53,20 +54,12 @@ export function AnalyzeView() {
       </header>
       <section class={s.field}>
         <h3 class={ui.sectionTitle}>
-          <Calendar size={13} /> Time window
+          <Calendar size={13} /> {analysis.running() ? analysis.scope() : label()}
         </h3>
-        <div class={s.choices}>
-          {WINDOWS.map((option) => (
-            <button
-              class={s.choice}
-              disabled={analysis.running()}
-              aria-pressed={analysis.period() === option.value ? "true" : "false"}
-              onClick={() => analysis.setPeriod(option.value)}
-            >
-              {option.label} <small>{option.hint}</small>
-            </button>
-          ))}
-        </div>
+        <p class="muted">
+          The global filters select sessions for this report. Archived snippets stay out of reports.{" "}
+          {count(x.scope().stats.tokens)} tokens · {count(x.scope().stats.credits)} credits.
+        </p>
         <h3 class={ui.sectionTitle}>Voice</h3>
         <div class={s.choices}>
           {VOICES.map((option) => (
@@ -82,12 +75,20 @@ export function AnalyzeView() {
         </div>
         <button
           class={ui.action({ intent: "primary" })}
-          disabled={analysis.running() || !isDesktop()}
-          onClick={analysis.run}
+          disabled={analysis.running() || !isDesktop() || !live().length}
+          onClick={() =>
+            void analysis.run({
+              ...x.scope().range,
+              to: Math.min(x.scope().range.to, Date.now() + 1),
+              label: label(),
+              sessions: Object.fromEntries(live().map((r) => [r.id, r.workspaceId])),
+            })
+          }
         >
           {analysis.running() ? (
             <>
-              <LoaderCircle size={16} class={ui.spinner} /> Analyzing…
+              <LoaderCircle size={16} class={ui.spinner} /> Analyzing…{" "}
+              {Math.max(0, Math.floor((x.now() - analysis.started()) / 1000))}s
             </>
           ) : (
             <>
@@ -121,7 +122,8 @@ export function AnalyzeView() {
           </Show>
         )}
       </Show>
-      <AnalysesView reloadKey={analysis.result()?.id} />
+      <Tools />
+      <AnalysesView reloadKey={(analysis.result()?.id ?? "") + "-" + x.analysesVersion()} />
     </div>
   );
 }

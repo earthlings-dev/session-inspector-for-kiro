@@ -11,9 +11,11 @@ use std::process::Command;
 use serde_json::json;
 
 use crate::backend::analysis;
+use crate::backend::analysis::Selection;
 use crate::backend::analysis::Window;
 use crate::backend::analysis::store;
 use crate::backend::mcp::REPORT_DIR_ENV;
+use crate::backend::mcp::SELECTION_ENV;
 use crate::backend::sessions::paths;
 
 /// Name used for the workspace agent file and CLI selection.
@@ -60,7 +62,7 @@ fn cli_paths(override_path: Option<&str>) -> Result<(PathBuf, OsString), String>
   clippy::single_call_fn,
   reason = "The agent file defines which tools and report directory the subprocess can use."
 )]
-fn write_agent(work_dir: &Path, report_dir: &Path, voice: Option<&str>) -> Result<(), String> {
+fn write_agent(work_dir: &Path, report_dir: &Path, voice: Option<&str>, selection: Option<&Selection>) -> Result<(), String> {
   let exe = env::current_exe().map_err(|error| format!("cannot resolve current exe: {error}"))?;
   let agents_dir = work_dir.join(".kiro/agents");
   fs::create_dir_all(&agents_dir).map_err(|error| error.to_string())?;
@@ -70,7 +72,7 @@ fn write_agent(work_dir: &Path, report_dir: &Path, voice: Option<&str>) -> Resul
     Some("neutral") => "neutral and analytical; just the facts.",
     _ => "direct, specific, second-person (\"you\"); encouraging but honest about failures.",
   };
-  let config = json!({
+  let mut config = json!({
       "name": AGENT_NAME,
       "description": "Read-only analyst over local Kiro session stats.",
       "prompt": PROMPT.replace("{{VOICE}}", tone),
@@ -94,6 +96,15 @@ fn write_agent(work_dir: &Path, report_dir: &Path, voice: Option<&str>) -> Resul
       "useLegacyMcpJson": false
   });
 
+  if let Some(scope) = selection {
+    let file = work_dir.join("selection.json");
+    fs::write(&file, serde_json::to_vec(scope).map_err(|error| error.to_string())?).map_err(|error| error.to_string())?;
+    let env = config
+      .pointer_mut("/mcpServers/sessions/env")
+      .and_then(serde_json::Value::as_object_mut)
+      .ok_or("Missing analyst environment")?;
+    env.extend([(SELECTION_ENV.into(), json!(file))]);
+  }
   let path = agents_dir.join(format!("{AGENT_NAME}.json"));
   fs::write(&path, serde_json::to_string_pretty(&config).map_err(|error| error.to_string())?).map_err(|error| error.to_string())?;
   Ok(())
@@ -120,22 +131,51 @@ pub(in crate::backend) fn run(window: Window, voice: Option<&str>, cli_path: Opt
 
   let overview = analysis::compute_overview(&paths, window);
   let seed = serde_json::to_string_pretty(&overview).map_err(|error| error.to_string())?;
+  launch(window.as_str(), voice, cli_path, &seed, None)
+}
 
+/// Run a desktop report only after its scope has been checked.
+#[allow(
+  clippy::single_call_fn,
+  reason = "The desktop validates its selected sessions before starting the analyst."
+)]
+pub(in crate::backend) fn selected(
+  scope: &Selection,
+  voice: Option<&str>,
+  cli_path: Option<&str>,
+) -> Result<store::AnalysisRecord, String> {
+  if scope.sessions.is_empty() || scope.to <= scope.from {
+    return Err("Choose at least one on-disk session in a valid interval".into());
+  }
+  let seed = serde_json::to_string(&scope.overview(&paths::resolve())).map_err(|error| error.to_string())?;
+  launch(&scope.label, voice, cli_path, &seed, Some(scope))
+}
+
+/// Give each invocation its own configuration, selection, and output directory.
+fn launch(
+  window: &str,
+  voice: Option<&str>,
+  cli_path: Option<&str>,
+  seed: &str,
+  selection: Option<&Selection>,
+) -> Result<store::AnalysisRecord, String> {
   let (executable, search_path) = cli_paths(cli_path)?;
-  let work_dir = env::temp_dir().join(format!("kiro-analyst-{}", process::id()));
+  let work_dir = env::temp_dir().join(format!("kiro-analyst-{}-{}", process::id(), chrono::Utc::now().timestamp_micros()));
   // The MCP server gets a separate output directory for this run.
   let report_dir = work_dir.join("report-out");
   fs::create_dir_all(&report_dir).map_err(|error| error.to_string())?;
 
-  write_agent(&work_dir, &report_dir, voice)?;
+  write_agent(&work_dir, &report_dir, voice, selection)?;
 
+  let period = if selection.is_some() {
+    format!("the selected interval ({window})")
+  } else {
+    format!("the last {window}")
+  };
   let message = format!(
-    "Analyze my Kiro usage for the last {win}.\n\nHere is the seed get_overview payload for this window (call the tools to dig \
-     deeper):\n\n```json\n{seed}\n```\n\nWrite the complete HTML report using the write_report tool with name=\"{name}\" (call it \
+    "Analyze my Kiro usage for {period}.\n\nHere is the seed get_overview payload for this window (call the tools to dig \
+     deeper):\n\n```json\n{seed}\n```\n\nWrite the complete HTML report using the write_report tool with name=\"{REPORT_NAME}\" (call it \
      repeatedly with that same name to append chunks for a large document).\n\nAfter the file is fully written, reply with just `done`.",
-    win = window.as_str(),
-    seed = seed,
-    name = REPORT_NAME,
   );
 
   // The agent configuration limits automatic approval to the session tools and thinking.
@@ -165,7 +205,7 @@ pub(in crate::backend) fn run(window: Window, voice: Option<&str>, cli_path: Opt
     .as_deref()
     .filter(|document| document.to_ascii_lowercase().contains("</html>"));
   if let Some(html) = complete {
-    return store::save(window.as_str(), voice.unwrap_or("default"), html);
+    return store::save(window, voice.unwrap_or("default"), html);
   }
 
   if !output.status.success() {
@@ -192,7 +232,7 @@ pub(in crate::backend) fn run(window: Window, voice: Option<&str>, cli_path: Opt
 
   // Fallback: the model printed HTML to the chat instead of writing the file.
   // store::save extracts the document (or wraps raw text) as needed.
-  store::save(window.as_str(), voice.unwrap_or("default"), &stdout)
+  store::save(window, voice.unwrap_or("default"), &stdout)
 }
 
 #[cfg(test)]
@@ -217,7 +257,7 @@ mod tests {
       (Some("neutral"), "neutral and analytical"),
       (None, "encouraging but honest"),
     ] {
-      write_agent(work, &directory, voice)?;
+      write_agent(work, &directory, voice, None)?;
       let config: Value = serde_json::from_slice(&fs::read(work.join(".kiro/agents/kiro-session-analyst.json"))?)?;
       let prompt = config.get("prompt").and_then(Value::as_str).ok_or("missing analyst prompt")?;
       equal((voice, prompt.contains(expected)), (voice, true))?;
@@ -272,6 +312,39 @@ mod tests {
       let inherited = root.join("bin");
       equal(directories.iter().filter(|entry| **entry == inherited).count(), 1)?;
       equal(cli_paths(Some("  /custom/cli  "))?.0, Path::new("/custom/cli"))
+    })
+  }
+
+  #[cfg(unix)]
+  #[test]
+  fn selected_reports_require_sessions_and_a_nonempty_interval_before_launch() -> TestResult {
+    use std::collections::BTreeMap;
+
+    use tauri::async_runtime::block_on;
+
+    use crate::backend::test_support::in_test_home;
+    use crate::backend::test_support::write_ide;
+
+    in_test_home(|root| {
+      reserve_local_cli(root)?;
+      write_ide(&paths::resolve(), "project", 10, &json!({"sessionId":"chosen"}))?;
+      let mut scope = Selection {
+        from:     10,
+        to:       11,
+        label:    "Selected day".into(),
+        sessions: BTreeMap::new(),
+      };
+      let run_report = |chosen: &Selection| selected(chosen, None, Some("/bin/echo"));
+      let rejection = Some("Choose at least one on-disk session in a valid interval");
+      equal(run_report(&scope).err().as_deref(), rejection)?;
+      scope.sessions.extend([("chosen".into(), "ide:project".into())]);
+      for end in [10, 9] {
+        scope.to = end;
+        equal(run_report(&scope).err().as_deref(), rejection)?;
+      }
+      equal(block_on(store::list_analyses())?.is_empty(), true)?;
+      scope.to = 11;
+      equal(run_report(&scope)?.window, scope.label)
     })
   }
 

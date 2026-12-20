@@ -1,6 +1,6 @@
 # Kiro Sessions Inspector
 
-Find a prompt in your [Kiro](https://kiro.dev/) IDE or CLI history, open the conversation around it, and inspect the tool calls that followed. The desktop app reads your local session files and tracks activity, models, and credits across workspaces. Browsing and search need no server or Kiro CLI installation.
+Find a prompt in your [Kiro](https://kiro.dev/) IDE or CLI history, open the conversation around it, and inspect the tool calls that followed. The desktop app reads your local session files and tracks activity, models, tokens, and credits across workspaces. Browsing and search need no server or Kiro CLI installation.
 
 This fork pairs a Solid interface with a Rust backend that shares session metadata across views. You can browse workspaces while the dashboard calculates usage and the search index catches up.
 
@@ -10,20 +10,38 @@ This fork pairs a Solid interface with a Rust backend that shares session metada
 
 ## Inspect a session
 
-Launch the app on the machine where you use Kiro. Select a workspace name to see its dashboard, or expand the arrow beside it to browse sessions and workflow runs. A workspace can still have a run even if it has no remaining sessions.
+Open the inspector on the machine where you use Kiro. The sidebar shows projects and sessions that match the global toolbar. Click a project name for its overview, click its arrow to browse sessions and workflow runs, or check several projects to compare them. A project can still have a workflow run even if it has no remaining sessions.
 
-1. In **Search**, enter a phrase you remember, such as `"retry budget"`. Filter by **IDE**, **CLI**, or **Unified** to narrow the highlighted matches.
-2. Open a result to read the transcript. Expand a tool call to see its input, output, and status. Select a linked subagent to open its conversation alongside the parent.
-3. For a workflow step, use the bar above the transcript to move between steps or return to the launching session. Use the session ID menu to copy the ID or a CLI resume command.
+1. Choose **Last week** and select two projects. The sidebar can order them by credits or reported tokens for that week. Use **Session order** to sort their conversations independently.
+2. Open **Path rules**, choose **Exclude** and **Directory and descendants**, and enter `/projects/archive`. Review the match count before applying the rule. This excludes `/projects/archive/app` and keeps `/projects/archive-old`. **Starts with** matches both. Multiple include rules admit any matching path, and exclusions win. Disabled rules have no effect.
+3. Use **Views** to save this selection with its rules, sort settings, and dashboard sections. **Reset** clears the current filters. Saved views and project definitions remain available.
+4. In **Search**, enter a phrase such as `"retry budget"`. Choose prompts, replies, or all messages. **Tool calls** scans names and arguments in the selected files on demand. This can take longer on large histories. Archived results have excerpts only.
+5. Click an excerpt to open the conversation. **Raw** shows the source text. **Rendered** formats headings, lists, tables, and code. Use the prompt and error arrows to navigate, expand tool calls to inspect results, and open a linked subagent alongside the conversation. Use **Back** to return to the original view.
+6. For a workflow step, use the bar above the transcript to move between steps or return to the launching session. The session ID menu copies the ID or a CLI resume command.
 
-If a recent conversation is missing, choose the control for the view you want to update.
+### Organize projects
+
+Use **Projects** to rename a project, pin it, or combine several recorded paths under one name. Choose **Show filtered-out projects** to manage paths hidden by the current selection. **Detach** returns one path to the list. **Split all** restores all members. **Rename / edit** changes membership, including moving paths from another group. The inspector applies path rules to the original directories before grouping them. New sessions under an existing member path join the group automatically.
+
+The inspector saves project names, memberships, pins, filter settings, saved searches, and saved views in local webview storage. These changes leave Kiro's session files, workspace paths, and resume locations intact. A saved search includes its text. Clear sensitive searches with the adjacent remove button.
+
+### Read usage and activity
+
+**Overview** shows individual sessions for a single project and a comparison across several projects. Use **Customize** to choose sections. Select a heatmap cell or trend bar to open its sessions. Dates follow the machine's local calendar. A session that spans several days counts once in the period and can appear on several days. Where an event time is unavailable, the inspector uses the session activity date. An open conversation retains its full history for context.
+
+**Tokens** distinguishes input, output, cached input, cache writes, and reasoning when the source exposes those counters. Cache and reasoning details do not increase the total. The coverage line counts sessions with totals. A dash means the data is unavailable. A zero means the source reported zero. Kiro stream estimates appear separately. Credits and context occupancy cannot establish a token count.
+
+The permission display distinguishes automatic approvals, automatic acceptance of file edits, and manual review. A session can show multiple recorded modes. Missing policy evidence displays **Unknown**. Agent names and interaction styles are separate fields.
+
+### Refresh and recover
 
 | Control | What changes |
 | --- | --- |
-| Sidebar → **Refresh sessions** | Rescans session headers and workflow runs. Search has its own index. |
-| **Search → Reindex** | Updates new and changed sessions, keeps archived matches, and reruns the current query. |
-| **Search → Rebuild** | Clears the search index and repopulates it from files still on disk. **Archived matches are lost.** |
-| **Settings → Show non-unified sessions** | Includes legacy IDE and CLI sessions in the sidebar and dashboards. Search has separate source filters. |
+| **Live** | Checks local changes while the window is visible and on focus. Click to force a rescan. A transcript follows new messages at the bottom and offers a jump button when you scroll up. |
+| **Settings → Data health** | Shows source availability, the latest check, index counts, and gaps in the selected measurements. |
+| **Settings → Update search index** | Updates new and changed messages, keeps archived matches, and reruns the current search. |
+| **Settings → Rebuild index** | Clears the index and repopulates it from files still on disk. **Archived matches are lost.** |
+| **Settings → Show non-unified sessions** | Chooses all formats or only Unified sessions in the global toolbar. |
 
 <details>
 <summary>Watch the upstream product tour</summary>
@@ -42,7 +60,7 @@ At launch, the desktop starts an incremental index update in the background. The
 
 ```text
 Kiro files ──▶ Session catalog ─┬─▶ Workspaces and workflow runs ──▶ Sidebar
-                                ├─▶ Usage summaries ───────────────▶ Dashboard
+                                ├─▶ Changed measurements ──────────▶ Filters ──▶ Overview, Projects, Sessions, Tokens, and Analyze
                                 └─▶ Indexer ──▶ SQLite FTS5 ───────▶ Search
 
 Sidebar or search result ──▶ Session files ──▶ Transcript reader ──▶ Session view
@@ -51,6 +69,8 @@ Sidebar or search result ──▶ Session files ──▶ Transcript reader ─
 ### One catalog for concurrent readers
 
 Upstream caches CLI metadata and reads unified traces for usage during discovery. Here, the [catalog](src-tauri/src/backend/sessions/catalog.rs) shares one scan of IDE, legacy CLI, and unified headers across concurrent requests. It indexes sessions by ID and workspace, resolves workflow membership once per scan, and defers usage calculations until a reader needs them. Workflow steps with missing credit totals can still require a trace read.
+
+The desktop [watcher](src-tauri/src/backend/sessions/live.rs) compares file sizes and modification times every 1.5 seconds while the window is visible. It publishes changed measurements alongside the current project tree. The [inspector](src/lib/inspector.ts) merges each revision, refreshes an open transcript when its source changes, and requests incremental indexing. [Shared filters](src/lib/scope.ts) compute membership and period totals before sorting. Search applies the selected IDs and time bounds before pagination. An analyst run freezes its allowed sessions and dates for the seed report and each MCP lookup.
 
 The catalog expires 30 seconds after a scan finishes. The next request starts a new scan, and manual refresh bypasses the wait. Both paths reuse headers whose file size and modification time match. The [dashboard](src-tauri/src/backend/sessions/dashboard.rs) can also reuse saved IDE execution summaries and usage from fully indexed unified traces after checking the files.
 
@@ -100,11 +120,11 @@ The test prints microseconds and parsed byte counts for the current build. See [
 
 Browsing, dashboards, search, and the `stats` command run locally. The app stores its SQLite database in `dev.kiro.sessions-inspector/search/index.sqlite` under your system's application data directory. Search indexes prompt and reply text and skips tool calls and results.
 
-**Deleting a session leaves its indexed text searchable.** After an incremental refresh, an archived result still shows snippets, but you can no longer open its transcript. Use **Search → Rebuild** to drop all archived results from the index.
+**Deleting a session leaves its indexed text searchable.** After an incremental refresh, an archived result still shows snippets, but you can no longer open its transcript. Use **Settings → Rebuild index** to drop all archived results from the index.
 
 ### Optional analysis with Kiro CLI
 
-Install and authenticate Kiro CLI, open **Analyze**, choose a time window and voice, and select **Run analysis**. The windows cover the past 24 hours, 7 days, or 30 days. Set **Settings → kiro-cli → Binary path** if the app cannot find `kiro-cli`.
+Install and authenticate Kiro CLI, choose projects and dates in the toolbar, open **Analyze**, choose a voice, and select **Run analysis**. Live refresh never starts a report. The standalone CLI retains its day, week, and month windows. Set **Settings → kiro-cli → Binary path** if the app cannot find `kiro-cli`.
 
 **Analysis uses Kiro's model service and may consume credits.** Kiro CLI receives usage and tool outcome statistics. Through the app's local [Model Context Protocol (MCP) tools](src-tauri/src/backend/mcp.rs), the analyst can request session details, including your original prompts. That information enters the model context. The tools exclude raw tool inputs and outputs.
 

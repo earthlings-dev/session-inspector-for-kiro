@@ -10,8 +10,6 @@ use std::io::Seek as _;
 use std::io::SeekFrom;
 use std::path::PathBuf;
 
-use base64::Engine as _;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::Utc;
 use parking_lot::Mutex;
 use rusqlite::Connection;
@@ -30,6 +28,7 @@ use crate::backend::sessions::cli::Usage;
 use crate::backend::sessions::cli::trace;
 use crate::backend::sessions::entries;
 use crate::backend::sessions::ide::get_ide_session_text;
+use crate::backend::sessions::insights::timestamp;
 use crate::backend::sessions::modified_ms;
 use crate::backend::sessions::paths;
 use crate::backend::sessions::paths::Paths;
@@ -84,7 +83,7 @@ fn enumerate(paths: &Paths, snapshot: &catalog::Catalog) -> impl Iterator<Item =
       date: metadata.activity(),
       session_id: metadata.session_id.clone(),
       source,
-      workspace_id: format!("{}:{}", source.as_str(), URL_SAFE_NO_PAD.encode(&metadata.cwd)),
+      workspace_id: catalog::workspace_key(source, &metadata.cwd),
       workspace_path: metadata.cwd.clone(),
       title: metadata.title.clone(),
       model: metadata.model.clone(),
@@ -120,6 +119,8 @@ fn enumerate(paths: &Paths, snapshot: &catalog::Catalog) -> impl Iterator<Item =
 /// A searchable speaker and text pair. Tool inputs and outputs stay out of the index.
 #[derive(Debug, PartialEq, Eq)]
 struct MsgRow {
+  /// Time assigned by the source.
+  at:   Option<i64>,
   /// Transcript speaker.
   role: String,
   /// Searchable prefix ending on a character boundary.
@@ -133,6 +134,7 @@ impl MsgRow {
       return None;
     }
     Some(Self {
+      at:   None,
       role: role.to_owned(),
       text: content.get(..content.floor_char_boundary(MAX_MSG_BYTES))?.to_owned(),
     })
@@ -291,23 +293,43 @@ impl Update {
   fn write(&self, conn: &Connection, session: &Descriptor) -> Result<(), String> {
     if self.replace {
       write_result(
+        conn.execute("DELETE FROM message_times WHERE session_id=?1", [&session.session_id]),
+        "delete timestamps",
+      )?;
+      write_result(
         conn.execute("DELETE FROM messages_fts WHERE session_id = ?1", [&session.session_id]),
         "delete messages",
       )?;
     }
     if !self.messages.is_empty() {
-      let mut insert = conn
-        .prepare_cached("INSERT INTO messages_fts (session_id, role, msg_index, content) VALUES (?1, ?2, ?3, ?4)")
-        .map_err(|error| format!("prepare insert: {error}"))?;
-      for (index, message) in (self.first..self.state.msg_count).zip(&self.messages) {
-        write_result(
-          insert.execute(params![session.session_id, message.role, index, message.text]),
-          "insert message",
-        )?;
-      }
+      self.write_messages(conn, session)?;
     }
     upsert_session(conn, session, &self.model, self.state.msg_count, self.cost)?;
     self.state.save(conn, session)
+  }
+
+  /// Pair each indexed message with its event time in the same savepoint.
+  #[allow(
+    clippy::single_call_fn,
+    reason = "Prepare both insert statements once per batch of messages."
+  )]
+  fn write_messages(&self, conn: &Connection, session: &Descriptor) -> Result<(), String> {
+    let mut stamp = conn
+      .prepare_cached("INSERT INTO message_times(session_id,msg_index,recorded_at) VALUES (?1,?2,?3)")
+      .map_err(|error| error.to_string())?;
+    let mut insert = conn
+      .prepare_cached("INSERT INTO messages_fts (session_id, role, msg_index, content) VALUES (?1, ?2, ?3, ?4)")
+      .map_err(|error| format!("prepare insert: {error}"))?;
+    for (index, message) in (self.first..self.state.msg_count).zip(&self.messages) {
+      if let Some(at) = message.at {
+        write_result(stamp.execute(params![session.session_id, index, at]), "index timestamp")?;
+      }
+      write_result(
+        insert.execute(params![session.session_id, message.role, index, message.text]),
+        "insert message",
+      )?;
+    }
+    Ok(())
   }
 }
 
@@ -337,7 +359,8 @@ fn extract_jsonl(mut input: impl BufRead, source: Source, usage: &mut Usage) -> 
     {
       usage.record(payload);
     }
-    if let Some(message) = MsgRow::from_event(&record, source) {
+    if let Some(mut message) = MsgRow::from_event(&record, source) {
+      message.at = timestamp(&record);
       messages.push(message);
     }
   }
@@ -412,7 +435,7 @@ fn extract(paths: &Paths, session: &Descriptor, metadata: &fs::Metadata, previou
   };
   match session.source {
     Source::Ide => {
-      let fingerprint = format!("{size}:{modified}");
+      let fingerprint = format!("v2:{size}:{modified}");
       if previous.and_then(|prior| prior.fingerprint.as_ref()) == Some(&fingerprint) {
         return Ok(None);
       }
@@ -423,7 +446,11 @@ fn extract(paths: &Paths, session: &Descriptor, metadata: &fs::Metadata, previou
       }
       update.messages = history
         .iter()
-        .filter_map(|entry| MsgRow::from_text(&entry.0, &entry.1))
+        .filter_map(|entry| {
+          let mut row = MsgRow::from_text(&entry.0, &entry.1)?;
+          row.at = entry.2;
+          Some(row)
+        })
         .collect();
       update.state.byte_offset = size;
       update.state.fingerprint = Some(fingerprint);
@@ -569,7 +596,7 @@ fn refresh_with(paths: &Paths, force: bool, progress: impl Fn(usize, usize)) -> 
   if force {
     let clear = conn.unchecked_transaction().map_err(|error| error.to_string())?;
     clear
-      .execute_batch("DELETE FROM messages_fts; DELETE FROM index_state; DELETE FROM sessions;")
+      .execute_batch("DELETE FROM messages_fts; DELETE FROM message_times; DELETE FROM index_state; DELETE FROM sessions;")
       .map_err(|error| format!("clear index: {error}"))?;
     clear.commit().map_err(|error| error.to_string())?;
   }
@@ -674,6 +701,7 @@ mod tests {
     let (messages, consumed) = extract_jsonl(raw.as_bytes(), Source::Unified, &mut Usage::default())?;
     equal(consumed, u64::try_from(first.len())?)?;
     equal(messages, vec![MsgRow {
+      at:   None,
       role: "user".into(),
       text: "hello there".into(),
     }])

@@ -3,6 +3,7 @@
 
 use std::env;
 use std::fs::OpenOptions;
+use std::fs::read;
 use std::io;
 use std::io::BufRead;
 use std::io::Write;
@@ -22,6 +23,8 @@ use crate::backend::sessions::text_field;
 
 /// The launcher selects the output directory before starting the MCP process.
 pub(super) const REPORT_DIR_ENV: &str = "KIRO_INSPECTOR_REPORT_DIR";
+/// Required allowlist file for desktop reports.
+pub(super) const SELECTION_ENV: &str = "KIRO_INSPECTOR_SELECTION";
 
 /// Respond to one request per line until the client closes the stream.
 #[allow(
@@ -29,6 +32,8 @@ pub(super) const REPORT_DIR_ENV: &str = "KIRO_INSPECTOR_REPORT_DIR";
   reason = "The stdio transport owns line framing, notification handling, and response flushing."
 )]
 pub(super) fn serve(input: impl BufRead, mut output: impl Write) -> io::Result<()> {
+  let locations = paths::resolve();
+  let selection = env::var_os(SELECTION_ENV).map(PathBuf::from);
   for incoming in input.lines() {
     let line = incoming?;
     if line.trim().is_empty() {
@@ -51,7 +56,7 @@ pub(super) fn serve(input: impl BufRead, mut output: impl Write) -> io::Result<(
       "notifications/initialized" | "initialized" => continue,
       "ping" => json!({}),
       "tools/list" => json!({"tools":tool_specs()}),
-      "tools/call" => match handle_tool_call(request.get("params").unwrap_or(&Value::Null)) {
+      "tools/call" => match handle_tool_call(request.get("params").unwrap_or(&Value::Null), &locations, selection.as_deref()) {
         Ok(content) => json!({"content":[{"type":"text","text":content}]}),
         Err(message) => json!({"content":[{"type":"text","text":message}],"isError":true}),
       },
@@ -158,35 +163,49 @@ fn tool_specs() -> Value {
   clippy::single_call_fn,
   reason = "MCP tool errors must be returned as content instead of protocol errors."
 )]
-fn handle_tool_call(params: &Value) -> Result<String, String> {
+fn handle_tool_call(params: &Value, locations: &paths::Paths, selection: Option<&Path>) -> Result<String, String> {
   let method = text_field(params, "name").ok_or("missing tool name")?;
   let args = params.get("arguments").unwrap_or(&Value::Null);
-  let paths = paths::resolve();
+  let scope: Option<analysis::Selection> = selection
+    .map(|path| {
+      let body = read(path).map_err(|error| error.to_string())?;
+      serde_json::from_slice(&body).map_err(|error| error.to_string())
+    })
+    .transpose()?;
+  let read = |id: &str| {
+    scope
+      .as_ref()
+      .map_or_else(|| analysis::session_by_id(locations, id), |selected| selected.read(locations, id))
+  };
   let window = || {
     let period = text_field(args, "window").ok_or("missing window (day|week|month)")?;
     Window::parse(period).ok_or_else(|| format!("invalid window: {period} (use day|week|month)"))
   };
-  let response = match method {
-    "get_overview" => serde_json::to_string_pretty(&analysis::compute_overview(&paths, window()?)),
-    "list_sessions" => serde_json::to_string_pretty(&analysis::list_session_rows(&paths, window()?)),
-    "get_session_stats" => {
+  let response = match (method, scope.as_ref()) {
+    ("get_overview", Some(selected)) => serde_json::to_string_pretty(&selected.overview(locations)),
+    ("list_sessions", Some(selected)) => {
+      serde_json::to_string_pretty(&selected.stats(locations).into_iter().map(|stat| stat.row).collect::<Vec<_>>())
+    }
+    ("get_overview", None) => serde_json::to_string_pretty(&analysis::compute_overview(locations, window()?)),
+    ("list_sessions", None) => serde_json::to_string_pretty(&analysis::list_session_rows(locations, window()?)),
+    ("get_session_stats", _) => {
       let id = text_field(args, "sessionId").ok_or("missing sessionId")?;
-      let detail = analysis::session_by_id(&paths, id)?;
+      let detail = read(id)?;
       serde_json::to_string_pretty(&SessionStats::summarize(&detail, Utc::now().timestamp_millis()))
     }
-    "get_user_prompts" => {
+    ("get_user_prompts", _) => {
       let limit = args.get("maxChars").and_then(Value::as_u64).unwrap_or_default().min(2000);
       let max_chars = usize::try_from(limit).map_err(|error| error.to_string())?;
       let id = text_field(args, "sessionId").ok_or("missing sessionId")?;
-      serde_json::to_string_pretty(&UserPrompts::from((analysis::session_by_id(&paths, id)?, max_chars)))
+      serde_json::to_string_pretty(&UserPrompts::from((read(id)?, max_chars)))
     }
-    "write_report" => {
+    ("write_report", _) => {
       let name = text_field(args, "name").ok_or("missing name")?;
       let content = text_field(args, "content").ok_or("missing content")?;
       let file = write_report(name, content)?;
       serde_json::to_string_pretty(&json!({"fileName":file,"bytesWritten":content.len()}))
     }
-    other => return Err(format!("unknown tool: {other}")),
+    (other, _) => return Err(format!("unknown tool: {other}")),
   };
   response.map_err(|error| error.to_string())
 }
@@ -244,9 +263,62 @@ fn write_report(name: &str, content: &str) -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
+  use std::fs;
+
   use super::*;
   use crate::backend::test_support::TestResult;
   use crate::backend::test_support::equal;
+  use crate::backend::test_support::session_paths;
+  use crate::backend::test_support::write_ide;
+
+  #[test]
+  fn report_tools_use_the_saved_selection_even_when_the_request_names_another_window() -> TestResult {
+    let locations = session_paths();
+    write_ide(
+      &locations,
+      "archive",
+      1000,
+      &json!({
+        "sessionId":"old","history":[
+          {"timestamp":1000,"message":{"role":"user","content":"selected"}},
+          {"timestamp":2000,"message":{"role":"user","content":"later"}}
+        ]
+      }),
+    )?;
+    write_ide(&locations, "current", Utc::now().timestamp_millis(), &json!({"sessionId":"recent"}))?;
+    let file = locations.global_storage.join("selection.json");
+    fs::write(
+      &file,
+      serde_json::to_vec(&json!({
+        "from":1000,"to":2000,"label":"Archive","sessions":{"old":"ide:archive"}
+      }))?,
+    )?;
+    let call = |method: &str, selection: Option<&Path>| -> TestResult<Value> {
+      let request = json!({"name":method,"arguments":{"window":"day","sessionId":"old"}});
+      Ok(serde_json::from_str(&handle_tool_call(&request, &locations, selection)?)?)
+    };
+    let selected = Some(file.as_path());
+    let overview = call("get_overview", selected)?;
+    equal(overview.get("window"), Some(&json!("Archive")))?;
+    equal(overview.get("totalMessages"), Some(&json!(1)))?;
+    equal(call("get_overview", None)?.get("window"), Some(&json!("day")))?;
+    for (scope, expected) in [(selected, "old"), (None, "recent")] {
+      let rows = call("list_sessions", scope)?;
+      equal(rows.as_array().map(Vec::len), Some(1))?;
+      equal(rows.pointer("/0/id"), Some(&json!(expected)))?;
+    }
+    equal(call("get_session_stats", selected)?.get("messages"), Some(&json!(1)))?;
+    equal(call("get_user_prompts", selected)?.get("prompts"), Some(&json!(["selected"])))?;
+    for name in ["get_user_prompts", "get_session_stats"] {
+      let request = json!({"name":name,"arguments":{"sessionId":"recent"}});
+      equal(
+        handle_tool_call(&request, &locations, selected).err().as_deref(),
+        Some("Session outside this analysis"),
+      )?;
+    }
+    fs::remove_file(&file)?;
+    equal(call("get_overview", selected).is_err(), true)
+  }
 
   #[test]
   fn discovery_exposes_the_analyst_tools_and_their_required_inputs() -> TestResult {

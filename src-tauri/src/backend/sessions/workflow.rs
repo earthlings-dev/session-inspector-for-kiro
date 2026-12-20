@@ -364,6 +364,7 @@ mod tests {
         }}
     });
     CliSessionMeta {
+      facts:      super::super::insights::Facts::default(),
       session_id: id.to_owned(),
       title:      format!("my-run \u{b7} {node}"),
       cwd:        "/tmp/proj".to_owned(),

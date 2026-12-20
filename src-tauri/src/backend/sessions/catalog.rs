@@ -40,6 +40,8 @@ struct Header {
 pub(in crate::backend) struct Catalog {
   /// Legacy headers precede unified headers for duplicate ID resolution.
   pub(in crate::backend) cli: Vec<CliSessionMeta>,
+  /// Existing legacy and unified session headers that failed to load.
+  pub(super) invalid_cli_headers: usize,
   /// IDE session lists in directory order.
   pub(in crate::backend) ide: Vec<Workspace>,
   /// First matching CLI header for transcript requests.
@@ -86,7 +88,7 @@ enum Parsed {
   /// IDE workspace with its list of sessions.
   Ide(Workspace),
   /// One legacy or unified header.
-  Cli(CliSessionMeta),
+  Cli(Box<CliSessionMeta>),
 }
 
 impl Parsed {
@@ -112,7 +114,7 @@ impl Parsed {
     if source == Source::Unified {
       header.usage = OnceLock::new();
     }
-    (!header.session_id.is_empty()).then_some(Self::Cli(header))
+    (!header.session_id.is_empty()).then_some(Self::Cli(Box::new(header)))
   }
 }
 
@@ -135,8 +137,12 @@ impl Catalog {
       Some((Parsed::load(entry.0, file, matching)?, stamp))
     });
     let mut snapshot = Self::default();
-    for ((_, file), result) in files.into_iter().zip(parsed) {
-      let Some((contents, stamp)) = result else { continue };
+    for ((source, file), result) in files.into_iter().zip(parsed) {
+      let Some((contents, stamp)) = result else {
+        let invalid = source != Source::Ide && file.is_file();
+        snapshot.invalid_cli_headers = snapshot.invalid_cli_headers.saturating_add(usize::from(invalid));
+        continue;
+      };
       let index = match contents {
         Parsed::Ide(group) => {
           let pos = snapshot.ide.len();
@@ -146,7 +152,7 @@ impl Catalog {
         Parsed::Cli(session) => {
           let pos = snapshot.cli.len();
           snapshot.workspaces.entry(session.cwd.clone()).or_default().push(pos);
-          snapshot.cli.push(session);
+          snapshot.cli.push(*session);
           pos
         }
       };
@@ -195,6 +201,63 @@ impl Catalog {
   pub(super) fn runs(&self, paths: &Paths) -> &[(String, WorkflowRun)] {
     self.workflows.get_or_init(|| load_workflow_runs(paths, &self.cli))
   }
+  /// Group the same snapshot that supplies the desktop metrics.
+  pub(super) fn groups(&self, paths: &Paths) -> Vec<Workspace> {
+    let snapshot = self;
+    let mut groups: HashMap<_, Group<'_>> = HashMap::new();
+    for entry in snapshot.runs(paths) {
+      groups
+        .entry((Source::Unified, entry.0.as_str()))
+        .or_default()
+        .workflows
+        .push(entry.1.clone());
+    }
+    for session in &snapshot.cli {
+      let source = Source::for_cli_version(session.version);
+      let path = if session.cwd.is_empty() {
+        "(unknown)"
+      } else {
+        session.cwd.as_str()
+      };
+      groups.entry((source, path)).or_default().headers.push(session);
+    }
+    let mut result = snapshot.ide.clone();
+    let mut cli: Vec<_> = groups
+      .into_iter()
+      .map(|((source, path), mut group)| {
+        group.headers.sort_by_key(|session| Reverse(session.updated_at));
+        group.workflows.sort_by_key(|run| Reverse(run.last_activity_at));
+        Workspace {
+          id: workspace_key(source, path),
+          source,
+          name: path.rsplit('/').find(|part| !part.is_empty()).unwrap_or(path).to_owned(),
+          path: path.to_owned(),
+          session_count: group.headers.len(),
+          sessions: group
+            .headers
+            .into_iter()
+            .map(|session| SessionSummary {
+              date: session.activity(),
+              id: session.session_id.clone(),
+              title: session.title.clone(),
+              source,
+              workflow_id: session.workflow.as_ref().map(|step| step.workflow_id.clone()),
+            })
+            .collect(),
+          workflows: group.workflows,
+        }
+      })
+      .collect();
+    cli.sort_by_key(|workspace| Reverse(workspace.session_count));
+    result.extend(cli);
+    result
+  }
+}
+
+/// Use the same original workspace key for listing, indexing, and scoped reads.
+pub(in crate::backend) fn workspace_key(source: Source, path: &str) -> String {
+  let key = if path.is_empty() { "(unknown)" } else { path };
+  format!("{}:{}", source.as_str(), URL_SAFE_NO_PAD.encode(key))
 }
 
 /// Per-source workspace contents before sorting and building the sidebar response.
@@ -213,53 +276,7 @@ struct Group<'a> {
 )]
 pub(in crate::backend) fn workspaces(paths: &Paths) -> Vec<Workspace> {
   let snapshot = get(paths);
-  let mut groups: HashMap<_, Group<'_>> = HashMap::new();
-  for entry in snapshot.runs(paths) {
-    groups
-      .entry((Source::Unified, entry.0.as_str()))
-      .or_default()
-      .workflows
-      .push(entry.1.clone());
-  }
-  for session in &snapshot.cli {
-    let source = Source::for_cli_version(session.version);
-    let path = if session.cwd.is_empty() {
-      "(unknown)"
-    } else {
-      session.cwd.as_str()
-    };
-    groups.entry((source, path)).or_default().headers.push(session);
-  }
-  let mut result = snapshot.ide.clone();
-  let mut cli: Vec<_> = groups
-    .into_iter()
-    .map(|((source, path), mut group)| {
-      group.headers.sort_by_key(|session| Reverse(session.updated_at));
-      group.workflows.sort_by_key(|run| Reverse(run.last_activity_at));
-      Workspace {
-        id: format!("{}:{}", source.as_str(), URL_SAFE_NO_PAD.encode(path)),
-        source,
-        name: path.rsplit('/').find(|part| !part.is_empty()).unwrap_or(path).to_owned(),
-        path: path.to_owned(),
-        session_count: group.headers.len(),
-        sessions: group
-          .headers
-          .into_iter()
-          .map(|session| SessionSummary {
-            date: session.activity(),
-            id: session.session_id.clone(),
-            title: session.title.clone(),
-            source,
-            workflow_id: session.workflow.as_ref().map(|step| step.workflow_id.clone()),
-          })
-          .collect(),
-        workflows: group.workflows,
-      }
-    })
-    .collect();
-  cli.sort_by_key(|workspace| Reverse(workspace.session_count));
-  result.extend(cli);
-  result
+  snapshot.groups(paths)
 }
 
 /// Concurrent readers wait on their generation without locking other roots.

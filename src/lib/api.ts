@@ -18,10 +18,7 @@ export async function listWorkspaces(refresh = false): Promise<Workspace[]> {
   return invoke<Workspace[]>("list_workspaces", { refresh });
 }
 
-export async function getSessionDetail(
-  workspaceId: string,
-  sessionId: string,
-): Promise<SessionDetail> {
+export async function getSessionDetail(workspaceId: string, sessionId: string): Promise<SessionDetail> {
   return invoke<SessionDetail>("get_session_detail", {
     workspaceId,
     sessionId,
@@ -33,39 +30,19 @@ export async function getSessionDetail(
  * `subSessionId` (see `Block`/`Action` in App.tsx). Only Unified (v3)
  * sessions can have these.
  */
-export async function getSubagentSession(
-  sessionId: string,
-  subSessionId: string,
-): Promise<SessionDetail> {
+export async function getSubagentSession(sessionId: string, subSessionId: string): Promise<SessionDetail> {
   return invoke<SessionDetail>("get_subagent_session", {
     sessionId,
     subSessionId,
   });
 }
 
-// Dashboard payload shape is defined and typed locally in Dashboard.tsx
-// (it's a plain JSON-shaped aggregate); these functions are generic so
-// the caller supplies that shape without a redundant duplicate type here.
-
-export async function getDashboard<T = unknown>(): Promise<T> {
-  return invoke<T>("get_dashboard");
-}
-
-/** Dashboard scoped to Unified (shared IDE+CLI format) sessions only. */
-export async function getUnifiedDashboard<T = unknown>(): Promise<T> {
-  return invoke<T>("get_unified_dashboard");
-}
-
-/**
- * Per-workspace dashboard, scoped to a single workspace path (covers IDE and
- * CLI-family sessions for that path). Pass `source: "unified"` to further
- * restrict it to Unified sessions only.
- */
-export async function getWorkspaceDashboard<T = unknown>(
-  path: string,
-  source?: string,
-): Promise<T> {
-  return invoke<T>("get_workspace_dashboard", { path, source });
+/** Map session IDs to their original workspace IDs for one bounded analyst run. */
+export interface ReportSelection {
+  sessions: Record<string, string>;
+  from: number;
+  to: number;
+  label: string;
 }
 
 /**
@@ -74,24 +51,20 @@ export async function getWorkspaceDashboard<T = unknown>(
  */
 export interface AnalysisRecord {
   id: string;
-  window: "day" | "week" | "month";
+  window: string;
   voice: string;
   createdAt: number;
   htmlPath: string;
   reportBytes: number;
 }
 
-/**
- * Run a headless Kiro analysis over the given window ("day" | "week" |
- * "month"). This spawns the local `kiro-cli` and a Rust-hosted stats MCP
- * server, persists the resulting HTML report, and returns its stored record.
- */
+/** Freeze the selected sessions and dates for one explicitly requested analysis. */
 export async function runAnalysis(
-  window: "day" | "week" | "month",
+  selection: ReportSelection,
   voice?: "default" | "blunt" | "neutral",
   cliPath?: string,
 ): Promise<AnalysisRecord> {
-  return invoke<AnalysisRecord>("run_analysis", { window, voice, cliPath });
+  return invoke<AnalysisRecord>("run_analysis", { window: selection.label, selection, voice, cliPath });
 }
 
 /** List all stored analyses, newest first. */
@@ -111,6 +84,7 @@ export async function deleteAnalysis(id: string): Promise<void> {
 
 /** One highlighted snippet from a matching message (HTML `<mark>` markers). */
 export interface SearchSnippet {
+  position: number;
   role: string;
   text: string;
 }
@@ -156,6 +130,8 @@ export async function searchSessions(
   opts: {
     source?: Source;
     workspacePath?: string;
+    scope?: [string[], [number, number]];
+    role?: string;
     limit?: number;
     offset?: number;
   } = {},
@@ -164,6 +140,8 @@ export async function searchSessions(
     query,
     source: opts.source,
     workspacePath: opts.workspacePath,
+    scope: opts.scope,
+    role: opts.role || undefined,
     limit: opts.limit,
     offset: opts.offset,
   });

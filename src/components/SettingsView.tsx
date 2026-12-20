@@ -2,11 +2,15 @@ import { ArrowUpCircle, Download, LoaderCircle, Settings, SlidersHorizontal, Ter
 import { Show } from "solid-js";
 import { Toggle } from "./Toggle";
 import { useApplication } from "../lib/application";
+import { useInspector } from "../lib/inspector";
+import { count } from "../lib/scope";
 import { isDesktop } from "../lib/api";
 import * as s from "../styles/tools.css.ts";
 import * as ui from "../styles/base.css.ts";
 
 export function SettingsView() {
+  const x = useInspector();
+  const rows = () => x.scope().rows;
   const { settings, updater } = useApplication();
   const busy = () => updater.status() === "checking" || updater.installing();
   function updateLabel() {
@@ -36,16 +40,64 @@ export function SettingsView() {
         <p class={ui.subtitle}>Preferences are stored locally on this machine.</p>
       </header>
       <section class={s.field}>
+        <h3>Data health</h3>
+        <p>Last check · {x.last() ? new Date(x.last()).toLocaleTimeString() : "Waiting"}</p>
+        <div class="pairs">
+          <span>{count(x.data().workspaces.reduce((n, w) => n + w.sessions.length, 0))} discovered</span>
+          <span>{count(x.stats()?.sessionCount)} indexed</span>
+          <span>{count(x.stats()?.archivedCount)} archived</span>
+          <span>{count(x.invalid())} unreadable headers</span>
+          <span>
+            {count([...x.data().measurements.values()].reduce((n, m) => n + m.facts.unreadable, 0))}{" "}
+            interrupted or unreadable records
+          </span>
+          <span>
+            {count(rows().filter((r) => r.permission === "Unknown").length)} unknown permissions in scope
+          </span>
+          <span>{count(rows().filter((r) => r.tokens == null).length)} missing token totals in scope</span>
+          <span>{count(rows().filter((r) => r.estimated).length)} estimated token counts in scope</span>
+        </div>
+        <p class="muted">
+          Detected sources · {[...new Set(x.data().workspaces.map((w) => w.source))].join(", ") || "None"} ·
+          Last index write{" "}
+          {x.stats()?.lastIndexedAt ? new Date(x.stats()!.lastIndexedAt!).toLocaleString() : "pending"}
+        </p>
+        <div class="pills">
+          <button class="control" disabled={x.pending()} onClick={() => void x.refresh(true)}>
+            Refresh
+          </button>
+          <button class="control" disabled={x.indexing()} onClick={() => void x.reindex()}>
+            Update search index
+          </button>
+          <button
+            class="control"
+            disabled={x.indexing()}
+            onClick={() => {
+              if (window.confirm("Rebuilding permanently drops archived search results. Continue?"))
+                void x.reindex(true);
+            }}
+          >
+            Rebuild index
+          </button>
+          <button class="link" onClick={() => x.navigate("projects")}>
+            Manage projects
+          </button>
+        </div>
+      </section>
+      <section class={s.field}>
         <h3 class={ui.sectionTitle}>Display</h3>
         <div class={s.setting}>
           <SlidersHorizontal size={15} />
           <div class={s.description}>
             Show non-unified sessions
-            <p class={s.detail}>Turn this off to show only Unified sessions in the sidebar and dashboards.</p>
+            <p class={s.detail}>Changes the global session format filter.</p>
           </div>
           <Toggle
-            checked={settings.showNonUnified()}
-            onChange={settings.setShowNonUnified}
+            checked={x.filters().source !== "unified"}
+            onChange={(value) => {
+              settings.setShowNonUnified(value);
+              x.filter({ source: value ? "" : "unified" });
+            }}
             label="Show non-unified sessions"
           />
         </div>

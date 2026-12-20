@@ -96,7 +96,7 @@ export function AnalysesView(props: { reloadKey: string | undefined }) {
         {(record) => (
           <div class={s.report}>
             <div class={s.description}>
-              <strong>{WINDOW_LABEL[record.window] ?? record.window}</strong>{" "}
+              <strong>{WINDOW_LABEL[record.window as keyof typeof WINDOW_LABEL] ?? record.window}</strong>{" "}
               <span class={s.voice}>{record.voice}</span>
               <p class={s.detail}>
                 {formatDate(record.createdAt)} · {formatBytes(record.reportBytes)}

@@ -19,6 +19,7 @@ use super::search::query;
 use super::sessions::catalog;
 use super::sessions::cli;
 use super::sessions::dashboard;
+use super::sessions::live::Watch;
 use super::sessions::paths;
 use super::test_support::TestResult;
 use super::test_support::equal;
@@ -122,6 +123,15 @@ fn mixed_history() -> TestResult {
     }
     let session = measure("open", || cli::get_cli_session(&roots, &catalog::get(&roots), "sess_0"))??;
     equal(session.message_count, 400)?;
+    let mut watch = Watch::default();
+    let initial = measure("live_initial", || watch.poll(&roots, 0, false))??.ok_or("missing initial measurements")?;
+    equal(initial.changes.len(), count)?;
+    let revision = initial.sequence;
+    let payload = measure("serialize_measurements", || serde_json::to_vec(&initial))??;
+    equal(payload.is_empty(), false)?;
+    drop(payload);
+    drop(initial);
+    equal(measure("live_idle", || watch.poll(&roots, revision, false))??.is_none(), true)?;
     let stats = measure("rebuild", || indexer::refresh(&roots, true))??;
     equal(stats.session_count, u64::try_from(count)?)?;
     let traces = mem::take(&mut *indexer::TRACE_READS.lock());
@@ -134,6 +144,8 @@ fn mixed_history() -> TestResult {
     let trace = roots.cli_v3_sessions_dir.join("project/sess_0/messages.jsonl");
     let line = b"{\"payload\":{\"type\":\"user\",\"content\":\"newtoken\"}}\n";
     fs::OpenOptions::new().append(true).open(trace)?.write_all(line)?;
+    let delta = measure("live_after_append", || watch.poll(&roots, revision, false))??.ok_or("missed append")?;
+    equal(delta.changes.len(), 1)?;
     let appended = measure("append", || indexer::refresh(&roots, false))??;
     equal(appended.message_count, stats.message_count.saturating_add(1))?;
     equal(indexer::TRACE_READS.lock().as_slice(), [u64::try_from(line.len())?])?;

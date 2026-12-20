@@ -11,25 +11,37 @@ use serde_json::json;
 
 use super::Usage;
 
-/// Read one event at a time, including a valid final record without a newline.
-pub(super) fn read_events(path: &Path) -> impl Iterator<Item = Value> + use<> {
-  File::open(path)
+/// Count malformed records without retaining their text.
+pub(super) fn read_events<'a>(path: &Path, unreadable: &'a mut u64) -> impl Iterator<Item = Value> + use<'a> {
+  let input = File::open(path);
+  if input.is_err() {
+    *unreadable = unreadable.saturating_add(1);
+  }
+  input
     .into_iter()
-    .flat_map(|file| BufReader::new(file).lines().map_while(Result::ok))
-    .filter_map(|line| serde_json::from_str(&line).ok())
+    .flat_map(|file| BufReader::new(file).lines())
+    .filter_map(move |line| {
+      let record = line.ok().and_then(|text| serde_json::from_str(&text).ok());
+      if record.is_none() {
+        *unreadable = unreadable.saturating_add(1);
+      }
+      record
+    })
 }
 
 use crate::backend::sessions::accrue;
 use crate::backend::sessions::entries;
+use crate::backend::sessions::insights::Events;
+use crate::backend::sessions::insights::Facts;
+use crate::backend::sessions::insights::credit;
+use crate::backend::sessions::insights::timestamp;
 use crate::backend::sessions::text_field;
 use crate::backend::sessions::types::Action;
 use crate::backend::sessions::types::HistoryMsg;
 
 /// Read each reported charge without copying the usage record.
 pub(super) fn credits(payload: &Value) -> impl Iterator<Item = f64> {
-  entries(payload, "promptTurnSummaries")
-    .iter()
-    .filter_map(|summary| summary.get("usage")?.as_f64())
+  entries(payload, "promptTurnSummaries").iter().filter_map(credit)
 }
 
 /// A call id identifies a particular action in a particular turn.
@@ -48,8 +60,9 @@ struct Transcript {
 
 impl Transcript {
   /// Start a user turn and end any ongoing assistant response.
-  fn prompt(&mut self, content: String) {
+  fn prompt(&mut self, content: String, at: Option<i64>) {
     self.history.push(HistoryMsg {
+      at,
       role: "user".to_owned(),
       content,
       ..Default::default()
@@ -101,7 +114,7 @@ fn tool(call: &Value, name_field: &str, input_field: &str) -> Action {
     .collect();
   let kind = match key.as_str() {
     "" if name.is_empty() => "tool",
-    "shell" | "executebash" | "runcommand" | "commandexecution" => "runCommand",
+    "shell" | "bash" | "execcommand" | "executebash" | "runcommand" | "commandexecution" => "runCommand",
     "read" | "fsread" | "readfile" | "readfiles" | "readmultiplefiles" => "readFiles",
     "write" | "fswrite" | "writefile" => "write",
     "replace" | "strreplace" => "replace",
@@ -169,28 +182,27 @@ pub(super) fn legacy_history(events: impl Iterator<Item = Value>, charges: Vec<f
   let mut turns = charges.into_iter();
   let mut transcript = Transcript::default();
   for record in events {
+    let at = timestamp(&record);
     let body = record.get("data").unwrap_or(&Value::Null);
     let parts = entries(body, "content");
     let kind = text_field(&record, "kind");
     if kind == Some("Prompt") {
-      transcript.prompt(legacy_text(parts));
+      transcript.prompt(legacy_text(parts), at);
       continue;
     }
     if kind == Some("AssistantMessage") {
       let Some((index, message)) = Transcript::assistant(&mut transcript.history, None, || turns.next().unwrap_or_default()) else {
         continue;
       };
+      message.at = message.at.or(at);
       for part in parts {
         let content = part.get("data").unwrap_or(&Value::Null);
         match text_field(part, "kind") {
           Some("text") => message.push_text(content.as_str().unwrap_or_default()),
-          Some("toolUse") => record_action(
-            &mut transcript.tools,
-            message,
-            index,
-            text_field(content, "toolUseId"),
-            tool(content, "name", "input"),
-          ),
+          Some("toolUse") => record_action(&mut transcript.tools, message, index, text_field(content, "toolUseId"), Action {
+            at,
+            ..tool(content, "name", "input")
+          }),
           _ => (),
         }
       }
@@ -207,6 +219,7 @@ pub(super) fn legacy_history(events: impl Iterator<Item = Value>, charges: Vec<f
       let Some(action) = take_call(&mut transcript.tools, &mut transcript.history, text_field(result, "toolUseId")) else {
         continue;
       };
+      action.duration_ms = elapsed(action.at, at);
       action.state = Some(match text_field(result, "status").unwrap_or_default() {
         "success" => outcome(false),
         "error" => outcome(true),
@@ -219,8 +232,30 @@ pub(super) fn legacy_history(events: impl Iterator<Item = Value>, charges: Vec<f
 }
 
 /// Parse both top-level and subagent traces with the same event ordering rules.
-pub(super) fn unified_history(path: &Path) -> (Vec<HistoryMsg>, Usage) {
-  parse_v3_records(read_events(path))
+pub(super) fn unified_history(path: &Path, facts: &mut Facts) -> (Vec<HistoryMsg>, Usage) {
+  let mut unreadable = 0;
+  let mut timeline = Events::new(facts);
+  let result = parse_v3_records(read_events(path, &mut unreadable).inspect(|event| {
+    if let Some(payload) = event.get("payload") {
+      timeline.record(payload, timestamp(event));
+    }
+  }));
+  facts.unreadable = unreadable;
+  result
+}
+
+/// Ignore durations when the source clock ran backward.
+fn elapsed(start: Option<i64>, end: Option<i64>) -> Option<i64> {
+  end?.checked_sub(start?).filter(|duration| *duration >= 0)
+}
+
+/// Prefer the measured duration when the source records it.
+fn call_duration(payload: &Value, start: Option<i64>, end: Option<i64>) -> Option<i64> {
+  payload
+    .get("durationMs")
+    .and_then(Value::as_i64)
+    .filter(|duration| *duration >= 0)
+    .or_else(|| elapsed(start, end))
 }
 
 /// Resolve late charges against the first reply for each execution after reading the stream.
@@ -233,6 +268,7 @@ pub(super) fn parse_v3_records(events: impl Iterator<Item = Value>) -> (Vec<Hist
   let mut usage = Usage::default();
   let mut transcript = Transcript::default();
   for mut record in events {
+    let at = timestamp(&record);
     let Some(payload) = record.get_mut("payload") else { continue };
     usage.record(payload);
     let event = text_field(payload, "type").unwrap_or_default();
@@ -244,7 +280,7 @@ pub(super) fn parse_v3_records(events: impl Iterator<Item = Value>) -> (Vec<Hist
       }
       "user" => {
         if let Some(content) = text_field(payload, "content").filter(|text| !text.trim().is_empty()) {
-          transcript.prompt(content.to_owned());
+          transcript.prompt(content.to_owned(), at);
         }
       }
       "assistant" | "tool_call" | "sub_agent_start" => {
@@ -257,9 +293,13 @@ pub(super) fn parse_v3_records(events: impl Iterator<Item = Value>) -> (Vec<Hist
         let Some((index, message)) = Transcript::assistant(&mut transcript.history, parent, f64::default) else {
           continue;
         };
+        message.at = message.at.or(at);
         match event {
           "tool_call" => {
-            let call = tool(payload, "toolName", "args");
+            let call = Action {
+              at,
+              ..tool(payload, "toolName", "args")
+            };
             record_action(&mut transcript.tools, message, index, text_field(payload, "toolCallId"), call);
           }
           "sub_agent_start" => {
@@ -268,12 +308,14 @@ pub(super) fn parse_v3_records(events: impl Iterator<Item = Value>) -> (Vec<Hist
               .filter(|name| !name.is_empty())
               .unwrap_or("invoke_sub_agent");
             let call = Action {
-              kind:           "subagent".to_owned(),
-              raw_tool_name:  Some(name.to_owned()),
-              state:          Some("Pending".to_owned()),
-              input:          Some(json!({"subAgentName":payload.get("subAgentName"),"prompt":payload.get("prompt")})),
+              at,
+              duration_ms: None,
+              kind: "subagent".to_owned(),
+              raw_tool_name: Some(name.to_owned()),
+              state: Some("Pending".to_owned()),
+              input: Some(json!({"subAgentName":payload.get("subAgentName"),"prompt":payload.get("prompt")})),
               sub_session_id: id.map(str::to_owned),
-              output:         None,
+              output: None,
             };
             record_action(&mut transcript.subagents, message, index, id, call);
           }
@@ -285,6 +327,7 @@ pub(super) fn parse_v3_records(events: impl Iterator<Item = Value>) -> (Vec<Hist
           continue;
         };
         let failed = payload.get("success").and_then(Value::as_bool) == Some(false);
+        action.duration_ms = call_duration(payload, action.at, at);
         action.state = Some(outcome(failed));
         let body = payload.get_mut("content").map_or(Value::Null, Value::take);
         action.output = Some(body.as_str().and_then(|text| serde_json::from_str(text).ok()).unwrap_or(body));
@@ -297,6 +340,7 @@ pub(super) fn parse_v3_records(events: impl Iterator<Item = Value>) -> (Vec<Hist
         ) else {
           continue;
         };
+        action.duration_ms = call_duration(payload, action.at, at);
         action.state = Some(outcome(text_field(payload, "status") == Some("error")));
         action.output = Some(json!({"response":payload.get("response"),"errorMessage":payload.get("errorMessage")}));
       }
@@ -401,10 +445,19 @@ mod tests {
   }
 
   #[test]
+  fn tool_timing_falls_back_to_elapsed_time_only_for_ordered_timestamps() -> TestResult {
+    let invalid = json!({"durationMs":-1});
+    equal(call_duration(&invalid, Some(10), Some(30)), Some(20))?;
+    equal(call_duration(&invalid, Some(10), Some(9)), None)?;
+    equal(call_duration(&invalid, None, Some(30)), None)?;
+    equal(call_duration(&json!({"durationMs":0}), Some(10), Some(30)), Some(0))
+  }
+
+  #[test]
   fn legacy_turn_retains_interleaving_and_resolves_its_result() -> TestResult {
     let raw = r#"{"kind":"Prompt","data":{"content":[{"kind":"text","data":"help"}]}}
-{"kind":"AssistantMessage","data":{"content":[{"kind":"text","data":"first"},{"kind":"toolUse","data":{"name":"fs_read","toolUseId":"a"}}]}}
-{"kind":"ToolResults","data":{"content":[{"kind":"toolResult","data":{"toolUseId":"a","status":"success","content":[{"kind":"text","data":"read"}]}}]}}
+{"kind":"AssistantMessage","data":{"meta":{"timestamp":2},"content":[{"kind":"text","data":"first"},{"kind":"toolUse","data":{"name":"fs_read","toolUseId":"a"}}]}}
+{"kind":"ToolResults","data":{"meta":{"timestamp":5},"content":[{"kind":"toolResult","data":{"toolUseId":"a","status":"success","content":[{"kind":"text","data":"read"}]}}]}}
 {"kind":"AssistantMessage","data":{"content":[{"kind":"text","data":"last"}]}}"#;
     let records = raw
       .lines()
@@ -418,6 +471,8 @@ mod tests {
     equal(user.role.as_str(), "user")?;
     equal(reply.content.as_str(), "first\nlast")?;
     equal(reply.cost, 1.5)?;
+    let call = reply.actions.first().ok_or("missing legacy call")?;
+    equal((call.at, call.duration_ms), (Some(2000), Some(3000)))?;
     let serialized = serde_json::to_value(reply)?;
     equal(serialized.get("blocks").and_then(Value::as_array).map(Vec::len), Some(3))?;
     equal(serialized.pointer("/blocks/1/actionState"), Some(&json!("Success")))?;

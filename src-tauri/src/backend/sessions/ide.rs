@@ -16,6 +16,10 @@ use serde::de::IgnoredAny;
 use serde_json::Value;
 
 use super::entries;
+use super::insights::Facts;
+use super::insights::Sample;
+use super::insights::credit;
+use super::insights::timestamp;
 use super::modified_ms;
 use super::paths::Paths;
 use super::text_field;
@@ -236,7 +240,7 @@ fn history_entry_text(entry: &Value) -> (String, String) {
 }
 
 /// Model and searchable speaker/text pairs from a single IDE session file.
-pub(in crate::backend) type SessionText = (String, Vec<(String, String)>);
+pub(in crate::backend) type SessionText = (String, Vec<(String, String, Option<i64>)>);
 
 /// Read only the session file for indexing, even when large execution logs exist.
 #[allow(
@@ -247,7 +251,13 @@ pub(in crate::backend) fn get_ide_session_text(paths: &Paths, workspace: &str, i
   let record = read_ide_session_file(paths, workspace, id)?;
   Ok((
     session_model(&record).unwrap_or_default().to_owned(),
-    entries(&record, "history").iter().map(history_entry_text).collect(),
+    entries(&record, "history")
+      .iter()
+      .map(|entry| {
+        let (role, body) = history_entry_text(entry);
+        (role, body, timestamp(entry))
+      })
+      .collect(),
   ))
 }
 
@@ -264,23 +274,43 @@ pub(in crate::backend) fn get_ide_session(paths: &Paths, workspace: &str, id: &s
   let ids = transcript.iter().filter_map(|entry| text_field(entry, "executionId")).collect();
   let executions = load_executions(paths, workspace_path, &ids);
   let mut history = Vec::new();
+  let mut facts = Facts::header(&record, timestamp(&record).unwrap_or_default());
+  let mut charged = BTreeSet::new();
   for entry in transcript {
     let (role, content) = history_entry_text(entry);
     let execution = text_field(entry, "executionId");
     let mut message = HistoryMsg {
+      at: timestamp(entry),
       role,
       execution_id: execution.map(str::to_owned),
       ..Default::default()
     };
     message.push_text(&content);
-    if let Some(details) = execution.and_then(|key| executions.get(key)) {
-      message.cost = entries(details, "usageSummary")
-        .iter()
-        .filter_map(|usage| usage.get("usage")?.as_f64())
-        .sum();
+    if let Some(details) = execution.filter(|key| charged.insert(*key)).and_then(|key| executions.get(key)) {
+      message.at = message.at.or_else(|| timestamp(details));
+      let mut sample = Sample {
+        at: message.at,
+        turns: 1,
+        message: Some(history.len()),
+        model: details.pointer("/input/model").and_then(Value::as_str).map(str::to_owned),
+        ..Sample::default()
+      };
+      sample.meter(details, entries(details, "usageSummary"));
+      if let Some(start) = message.at {
+        sample.duration_ms = Some(active_ms(
+          start,
+          entries(details, "actions")
+            .iter()
+            .filter_map(|event| event.get("emittedAt")?.as_i64()),
+        ));
+      }
+      facts.samples.push(sample);
+      message.cost = entries(details, "usageSummary").iter().filter_map(credit).sum();
       message.extend_actions(entries(details, "actions").iter().filter_map(|event| {
         let kind = text_field(event, "actionType").filter(|name| visible_action(name))?;
         Some(Action {
+          at: timestamp(event),
+          duration_ms: event.get("durationMs").and_then(Value::as_i64),
           kind: kind.to_owned(),
           state: text_field(event, "actionState").map(str::to_owned),
           input: event.get("input").cloned(),
@@ -304,12 +334,14 @@ pub(in crate::backend) fn get_ide_session(paths: &Paths, workspace: &str, id: &s
       ))
     })
     .fold(0, i64::saturating_add);
+  facts.finish(&history);
   Ok(SessionDetail {
     source: Source::Ide,
     session_id: text_field(&record, "sessionId").unwrap_or_default().to_owned(),
     title: text_field(&record, "title").unwrap_or_default().to_owned(),
     model: session_model(&record).unwrap_or_default().to_owned(),
-    autonomy_mode: text_field(&record, "autonomyMode").unwrap_or_default().to_owned(),
+    autonomy_mode: facts.mode(),
+    facts,
     session_type: text_field(&record, "sessionType").unwrap_or_default().to_owned(),
     context_usage: record.get("contextUsagePercentage").and_then(Value::as_f64).unwrap_or_default(),
     workspace_path: workspace_path.to_owned(),
@@ -389,11 +421,49 @@ mod tests {
   fn write_execution(paths: &Paths, name: &str, id: &str, cost: f64) -> TestResult {
     let directory = paths.global_storage.join(sha256_hex_prefix(WS_PATH, 32)).join("agent");
     fs::create_dir_all(&directory)?;
-    let execution = json!({"executionId":id,"startTime":1000,"usageSummary":[{"usage":cost}],
-      "actions":[{"actionType":"readFiles","actionState":"Success","emittedAt":1500,
+    let execution = json!({"executionId":id,"startTime":1000,"input":{"model":"model-a"},"usageSummary":[{"usage":cost}],
+      "actions":[{"actionType":"readFiles","actionState":"Success","timestamp":1200,"durationMs":255,"emittedAt":1500,
         "input":{"path":"src/main.rs"},"output":{"padding":"x".repeat(100)}}]});
     fs::write(directory.join(name), execution.to_string())?;
     Ok(())
+  }
+
+  #[test]
+  fn a_shared_execution_charges_only_the_first_message_that_references_it() -> TestResult {
+    let paths = session_paths();
+    write_ide(
+      &paths,
+      WS_DIR_NAME,
+      500,
+      &json!({
+        "sessionId":"shared","workspaceDirectory":WS_PATH,"history":[
+          {"timestamp":700,"message":{"role":"user","content":"inspect"}},
+          {"timestamp":800,"message":{"role":"assistant","content":"starting"}},
+          {"executionId":"work","message":{"role":"assistant","content":"reading"}},
+          {"executionId":"work","timestamp":1600,"message":{"role":"assistant","content":"done"}}
+        ]
+      }),
+    )?;
+    write_execution(&paths, &sha256_hex_prefix("work", 32), "work", 1.25)?;
+    let detail = get_ide_session(&paths, WS_DIR_NAME, "shared")?;
+    equal(detail.history.iter().map(|msg| msg.at).collect::<Vec<_>>(), [
+      Some(700),
+      Some(800),
+      Some(1000),
+      Some(1600),
+    ])?;
+    let mut turns = detail.facts.samples.iter().filter(|sample| sample.credits.is_some());
+    let turn = turns.next().ok_or("missing execution charge")?;
+    equal(turns.next().is_none(), true)?;
+    equal((turn.message, turn.turns, turn.model.as_deref()), (Some(2), 1, Some("model-a")))?;
+    equal((turn.at, turn.duration_ms, turn.credits), (Some(1000), Some(500), Some(1.25)))?;
+    let call = detail
+      .history
+      .get(2)
+      .and_then(|msg| msg.actions.first())
+      .ok_or("missing read action")?;
+    equal((call.at, call.duration_ms), (Some(1200), Some(255)))?;
+    equal(detail.total_cost, 1.25)
   }
 
   #[test]
@@ -442,7 +512,7 @@ mod tests {
       detail
         .history
         .into_iter()
-        .map(|turn| (turn.role, turn.content))
+        .map(|turn| (turn.role, turn.content, None))
         .collect::<Vec<_>>(),
     )
   }

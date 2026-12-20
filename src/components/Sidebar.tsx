@@ -1,119 +1,20 @@
+/** Navigation uses the filtered project list. Expanding a folder never changes the selection, and each session opens through its original workspace. */
 import { createMemo, createSignal, For, Show } from "solid-js";
-import { ChevronRight, FolderOpen, RefreshCw, Workflow } from "@lucide/solid";
-import type { WorkflowNode, WorkflowRun, Workspace } from "../App";
-import { ALL_SOURCES, SOURCE_LABELS, type Source } from "../lib/source";
-import { SourceIcon } from "./SourceIcon";
+import { ChevronRight, Folder, Workflow, MoreHorizontal, ArrowDown, ArrowUp, Pin } from "@lucide/solid";
+import type { WorkflowNode, WorkflowRun } from "../App";
 import { WorkflowStatusIcon } from "./WorkflowStatusIcon";
-import { useApplication } from "../lib/application";
+import { SourceIcon } from "./SourceIcon";
+import { useInspector } from "../lib/inspector";
+import { count, type Project, type Order, type Row, type Sort } from "../lib/scope";
 import * as s from "../styles/sidebar.css.ts";
 import * as ui from "../styles/base.css.ts";
-import { formatCount, formatDuration } from "../lib/format";
+import { formatDuration } from "../lib/format";
 import { isCompleted, leafNodes, nodeDuration, runSessionIds, statusLabel } from "../lib/workflow";
-
-interface Props {
-  workspaces: Workspace[];
-  selectedSession: { workspaceId: string; sessionId: string } | null;
-  selectedWorkspaceId: string | null;
-  onSelect: (workspaceId: string, sessionId: string) => void;
-  onSelectWorkspace: (workspaceId: string) => void;
-  onRefresh?: () => void;
-  refreshing?: boolean;
-}
-
-type SourceFilter = "all" | Source;
-
-/** A session as shown in the sidebar, tagged with the specific per-source
- * workspace id needed to load it (a single real-world workspace can have
- * sessions from more than one source — IDE, legacy CLI, Unified — each
- * with its own backing workspace id). */
-interface SidebarSession {
-  id: string;
-  title: string;
-  date: number;
-  source: Source;
-  workspaceId: string;
-}
-
-/** One real-world workspace (grouped by path), merged across every source
- * that has sessions in it. */
-interface MergedWorkspace {
-  key: string;
-  latest: number;
-  path: string;
-  name: string;
-  /** Every underlying per-source workspace id folded into this group —
-   * used to resolve "is this group the selected one" and as a stand-in id
-   * when the dashboard is opened for the whole group. */
-  ids: string[];
-  sessions: SidebarSession[];
-  /** Workflow runs in this workspace, each tagged with the (Unified)
-   * workspace id its step sessions load through. */
-  workflows: { run: WorkflowRun; workspaceId: string }[];
-}
-
-/** Group raw (per-source) workspaces into one entry per real-world path, so
- * a project visited via more than one source shows as a single workspace
- * with each session tagged by its own source instead of as separate
- * per-source workspace entries. Sorted by most recently active first. */
-function mergeWorkspaces(workspaces: Workspace[]): MergedWorkspace[] {
-  const byPath = new Map<string, MergedWorkspace>();
-  for (const ws of workspaces) {
-    const key = ws.path || ws.name;
-    let merged = byPath.get(key);
-    if (!merged) {
-      merged = { key, latest: 0, path: ws.path, name: ws.name, ids: [], sessions: [], workflows: [] };
-      byPath.set(key, merged);
-    }
-    merged.ids.push(ws.id);
-    for (const s of ws.sessions) {
-      merged.latest = Math.max(merged.latest, s.date);
-      merged.sessions.push({ ...s, workspaceId: ws.id });
-    }
-    for (const run of ws.workflows ?? []) {
-      merged.latest = Math.max(merged.latest, run.lastActivityAt);
-      merged.workflows.push({ run, workspaceId: ws.id });
-    }
-  }
-  return Array.from(byPath.values()).sort((a, b) => b.latest - a.latest);
-}
-
-type WorkspaceRow =
-  | { kind: "session"; date: number; session: SidebarSession; launchedWorkflow: boolean }
-  | { kind: "workflow"; date: number; run: WorkflowRun; workspaceId: string };
-
-/** A workspace's sidebar rows, newest first: its workflow runs, plus every
- * session that isn't a step of one of those runs (steps are listed inside
- * their run instead). */
-function workspaceRows(ws: MergedWorkspace): WorkspaceRow[] {
-  const stepIds = new Set<string>();
-  const parentIds = new Set<string>();
-  for (const { run } of ws.workflows) {
-    for (const id of runSessionIds(run)) stepIds.add(id);
-    if (run.parentSessionId) parentIds.add(run.parentSessionId);
-  }
-  const rows: WorkspaceRow[] = [
-    ...ws.workflows.map(({ run, workspaceId }) => ({
-      kind: "workflow" as const,
-      date: run.lastActivityAt,
-      run,
-      workspaceId,
-    })),
-    ...ws.sessions
-      .filter((s) => !stepIds.has(s.id))
-      .map((s) => ({
-        kind: "session" as const,
-        date: s.date,
-        session: s,
-        launchedWorkflow: parentIds.has(s.id),
-      })),
-  ];
-  return rows.sort((a, b) => b.date - a.date);
-}
 
 interface WorkflowProps {
   workspaceId: string;
   selected: string | undefined;
-  onSelect: Props["onSelect"];
+  onSelect: (workspaceId: string, sessionId: string) => void;
 }
 
 function Steps(props: WorkflowProps & { nodes: WorkflowNode[] }) {
@@ -191,182 +92,302 @@ function WorkflowRow(
   );
 }
 
-export function Sidebar(props: Props) {
-  const { settings } = useApplication();
-  const [expanded, setExpanded] = createSignal(new Set<string>());
-  const [filter, setFilter] = createSignal<SourceFilter>("all");
-  const [runs, setRuns] = createSignal(new Map<string, boolean>());
-  const counts = createMemo(() => {
-    const totals = { ide: 0, cli: 0, unified: 0 };
-    for (const group of props.workspaces) totals[group.source] += group.sessionCount;
-    return totals;
-  });
-  const groups = createMemo(() =>
-    mergeWorkspaces(
-      settings.showNonUnified()
-        ? props.workspaces
-        : props.workspaces.filter((group) => group.source === "unified"),
-    ),
-  );
-  const visible = createMemo(() => {
-    const source = filter();
-    if (!settings.showNonUnified() || source === "all") return groups();
-    return groups()
-      .map((group) => ({
-        ...group,
-        sessions: group.sessions.filter((session) => session.source === source),
-        workflows: source === "unified" ? group.workflows : [],
-      }))
-      .filter((group) => group.sessions.length || group.workflows.length);
-  });
-  function toggle(key: string) {
-    setExpanded((previous) => {
-      const next = new Set(previous);
-      if (!next.delete(key)) next.add(key);
-      return next;
-    });
+const sortNames: Record<Sort, string> = {
+  date: "Activity",
+  created: "Created",
+  name: "Name",
+  sessions: "Sessions",
+  credits: "Credits",
+  tokens: "Tokens",
+  duration: "Duration",
+  messages: "Messages",
+  failures: "Failures",
+};
+function sortValue(row: Project | Row, key: Sort) {
+  const stats = "stats" in row ? row.stats : row;
+  switch (key) {
+    case "date":
+    case "created":
+      return Number.isFinite(stats[key]) && stats[key]
+        ? new Date(stats[key]).toLocaleDateString(undefined, { month: "short", day: "numeric" })
+        : "—";
+    case "duration":
+      return stats.duration == null ? "—" : formatDuration(stats.duration);
+    case "sessions":
+    case "name":
+      return count("stats" in row ? row.stats.sessions : stats.messages, true);
+    default:
+      return count(stats[key], true);
   }
-
+}
+export function SortControl(props: { which: "projects" | "sessions" }) {
+  const x = useInspector();
+  const order = () => x.prefs()[props.which];
+  const update = (next: Order) => x.save({ [props.which]: next });
   return (
-    <aside class={s.sidebar}>
-      <header class={s.header}>
-        <div class={ui.sectionHeader}>
-          <h1 class={s.title}>Sessions Inspector</h1>
+    <div class="line sort">
+      <select
+        aria-label={"Sort " + props.which}
+        value={order().by}
+        onChange={(e) => update({ ...order(), by: e.currentTarget.value as Sort })}
+      >
+        {Object.entries(sortNames)
+          .filter(([key]) => props.which === "projects" || key !== "sessions")
+          .map(([key, label]) => (
+            <option value={key}>{label}</option>
+          ))}
+      </select>
+      <button
+        class="icon"
+        aria-label={"Reverse " + props.which + " sort"}
+        onClick={() => update({ ...order(), asc: !order().asc })}
+      >
+        {order().asc ? <ArrowUp size={14} /> : <ArrowDown size={14} />}
+      </button>
+    </div>
+  );
+}
+function ProjectRow(props: { item: Project; choose: (e: MouseEvent, checkbox: boolean) => void }) {
+  const x = useInspector(),
+    p = () => props.item;
+  const [menu, setMenu] = createSignal(false);
+  const [limit, setLimit] = createSignal(100);
+  const open = () => x.expanded().has(p().key);
+  const checked = () => p().paths.some((path) => x.filters().paths.includes(path));
+  const pinned = () => p().paths.some((path) => x.prefs().pins.includes(path));
+  const alias = () => x.groups().find((g) => g.paths.some((path) => p().paths.includes(path)));
+  const toggle = () => {
+    const copy = new Set(x.expanded());
+    if (!copy.delete(p().key)) copy.add(p().key);
+    x.setExpanded(copy);
+  };
+  const children = createMemo(() => {
+    const steps = new Set(p().workflows.flatMap(({ run }) => [...runSessionIds(run)]));
+    return p().rows.filter((row) => !steps.has(row.id));
+  });
+  return (
+    <div
+      onContextMenu={(e) => {
+        e.preventDefault();
+        setMenu(true);
+      }}
+    >
+      <div class={"projectRow" + (checked() ? " checked" : "")}>
+        <button
+          class="icon"
+          aria-expanded={open() ? "true" : "false"}
+          aria-label={"Expand " + p().name}
+          onClick={toggle}
+        >
+          <ChevronRight size={14} class={s.disclosure({ open: open() })} />
+        </button>
+        <input
+          aria-label={"Select " + p().name}
+          type="checkbox"
+          checked={checked()}
+          onClick={(e) => props.choose(e, true)}
+        />
+        <button class="line projectLink" title={p().paths.join("\n")} onClick={(e) => props.choose(e, false)}>
+          {pinned() ? <Pin size={14} /> : <Folder size={15} />}
+          <span class={s.label}>{p().name}</span>
+          <span class="figure">{sortValue(p(), x.prefs().projects.by)}</span>
+        </button>
+        <button class="icon" aria-label={"Organize " + p().name} onClick={() => setMenu(!menu())}>
+          <MoreHorizontal size={14} />
+        </button>
+      </div>
+      <Show when={menu()}>
+        <div class="stack menu">
+          <span class="muted">{p().paths.join(" · ")}</span>
           <button
-            class={ui.action({ intent: "subtle" })}
-            title="Refresh sessions"
-            aria-label="Refresh sessions"
-            disabled={props.refreshing}
-            onClick={() => props.onRefresh?.()}
+            class="control"
+            onClick={() => {
+              x.save({
+                pins: pinned()
+                  ? x.prefs().pins.filter((path) => !p().paths.includes(path))
+                  : [...x.prefs().pins, ...p().paths],
+              });
+              setMenu(false);
+            }}
           >
-            <RefreshCw size={13} class={props.refreshing ? ui.spinner : ""} />
+            {pinned() ? "Unpin" : "Pin to top"}
+          </button>
+          <button
+            class="control"
+            onClick={() => {
+              x.navigate("projects");
+              x.organize(alias() ?? { name: p().name, paths: p().paths });
+              setMenu(false);
+            }}
+          >
+            Manage project
+          </button>
+          <button
+            class="control"
+            onClick={() =>
+              x.filter({
+                rules: [
+                  ...x.filters().rules,
+                  ...p().paths.map((value) => ({
+                    value,
+                    enabled: true,
+                    operator: "exact" as const,
+                    action: "exclude" as const,
+                  })),
+                ],
+              })
+            }
+          >
+            Exclude project
+          </button>
+          <button class="quiet" onClick={() => setMenu(false)}>
+            Cancel
           </button>
         </div>
-        <p class={s.counts}>
-          {formatCount(visible().length, "workspace")} ·{" "}
-          {formatCount(
-            visible().reduce((sum, group) => sum + group.sessions.length, 0),
-            "session",
-          )}
-        </p>
-        <Show when={settings.showNonUnified()}>
-          <div class={s.counts}>
-            {ALL_SOURCES.map((source) => (
-              <span>
-                <SourceIcon source={source} size={10} /> {SOURCE_LABELS[source]} {counts()[source]}
-              </span>
-            ))}
-          </div>
-        </Show>
-      </header>
-      <Show when={settings.showNonUnified()}>
-        <div class={s.filters}>
-          {(["all", ...ALL_SOURCES] as const).map((source) => (
-            <button class={ui.option({ active: source === filter() })} onClick={() => setFilter(source)}>
-              {source === "all" ? (
-                "All"
-              ) : (
-                <>
-                  <SourceIcon source={source} size={10} />
-                  {SOURCE_LABELS[source]}
-                </>
-              )}
+      </Show>
+      <Show when={open()}>
+        <div class={s.tree}>
+          <For each={p().workflows}>
+            {(entry) => (
+              <WorkflowRow
+                run={entry.run}
+                workspaceId={entry.workspaceId}
+                selected={x.selected()?.sessionId}
+                onSelect={x.open}
+                open={x.expandedRuns().get(entry.run.id)}
+                toggle={(value) => x.setExpandedRuns((old) => new Map(old).set(entry.run.id, value))}
+              />
+            )}
+          </For>
+          <For each={children().slice(0, limit())}>
+            {(row) => (
+              <button
+                class={x.selectionKey() === row.key ? s.selected[row.source] : s.item}
+                disabled={row.archived}
+                title={row.title + " · " + row.path}
+                onClick={() => x.open(row.workspaceId, row.id)}
+              >
+                <SourceIcon source={row.source} size={10} />
+                <span class={s.label}>{row.title}</span>
+                {p().workflows.some(({ run }) => run.parentSessionId === row.id) && <Workflow size={12} />}
+                <span class="figure">
+                  {row.archived ? "Archived" : sortValue(row, x.prefs().sessions.by)}
+                </span>
+              </button>
+            )}
+          </For>
+          <Show when={children().length > limit()}>
+            <button class="link" onClick={() => setLimit((n) => n + 100)}>
+              Show more
             </button>
-          ))}
+          </Show>
         </div>
       </Show>
+    </div>
+  );
+}
+export function Sidebar() {
+  const x = useInspector();
+  let anchor: string | undefined;
+  const visible = createMemo(() =>
+    x
+      .scope()
+      .projects.filter((p) =>
+        [p.name, ...p.paths].some((v) => v.toLowerCase().includes(x.projectQuery().trim().toLowerCase())),
+      ),
+  );
+  function choose(event: MouseEvent, p: Project, checkbox: boolean) {
+    const selected = x.filters().paths;
+    if (event.shiftKey && anchor) {
+      const start = visible().findIndex((item) => item.key === anchor),
+        end = visible().findIndex((item) => item.key === p.key);
+      if (start >= 0) {
+        x.selectPaths([
+          ...selected,
+          ...visible()
+            .slice(Math.min(start, end), Math.max(start, end) + 1)
+            .flatMap((item) => item.paths),
+        ]);
+        return;
+      }
+    }
+    anchor = p.key;
+    if (checkbox || event.ctrlKey || event.metaKey)
+      x.selectPaths(
+        p.paths.some((path) => selected.includes(path))
+          ? selected.filter((path) => !p.paths.includes(path))
+          : [...selected, ...p.paths],
+      );
+    else x.showProject(p.paths);
+  }
+  function resize(value: number) {
+    x.save({ width: Math.min(Math.max(248, value), Math.min(window.innerWidth - 560, 560)) });
+  }
+  return (
+    <aside class="sidebar" style={{ width: x.prefs().width + "px" }}>
+      <header class="stack">
+        <div class="between">
+          <h3>Projects</h3>
+          <SortControl which="projects" />
+        </div>
+        <input
+          class={ui.input}
+          type="search"
+          placeholder="Find a project"
+          aria-label="Find a project"
+          value={x.projectQuery()}
+          onInput={(e) => x.setProjectQuery(e.currentTarget.value)}
+        />
+        <div class="between muted">
+          <button class="link" onClick={() => x.selectPaths(visible().flatMap((p) => p.paths))}>
+            Select {visible().length} visible
+          </button>
+          <Show when={x.filters().paths.length}>
+            <button class="quiet" onClick={() => x.selectPaths([])}>
+              Clear selection
+            </button>
+          </Show>
+        </div>
+        <div class="between muted">
+          <span>
+            {x.filters().paths.length
+              ? x.scope().selected.length + " selected"
+              : x.scope().projects.length + " projects"}{" "}
+            · {count(x.scope().rows.length)} sessions
+          </span>
+          <button class="control" onClick={() => x.navigate("projects")}>
+            Manage
+          </button>
+        </div>
+        <div class="between muted">
+          Session order
+          <SortControl which="sessions" />
+        </div>
+      </header>
       <div class={s.list}>
         <For
           each={visible()}
-          fallback={
-            <div class={ui.empty}>
-              {props.refreshing ? "Loading sessions…" : "No workspaces for this filter."}
-            </div>
-          }
+          keyed={(p) => p.key}
+          fallback={<div class={ui.empty}>{x.pending() ? "Loading sessions…" : "No projects match."}</div>}
         >
-          {(group) => {
-            const isOpen = createMemo(() => expanded().has(group.key));
-            const sources = ALL_SOURCES.filter((source) =>
-              group.sessions.some((item) => item.source === source),
-            );
-            const rows = createMemo(() => (isOpen() ? workspaceRows(group) : []));
-            return (
-              <>
-                <div class={s.project({ selected: group.ids.includes(props.selectedWorkspaceId ?? "") })}>
-                  <button
-                    aria-label="Toggle sessions"
-                    aria-expanded={isOpen() ? "true" : "false"}
-                    onClick={() => toggle(group.key)}
-                  >
-                    <ChevronRight size={14} class={s.disclosure({ open: isOpen() })} />
-                  </button>
-                  <button
-                    class={s.projectLink}
-                    title="Show workspace dashboard"
-                    onClick={() => {
-                      const id = group.ids[0];
-                      if (id) props.onSelectWorkspace(id);
-                    }}
-                  >
-                    <FolderOpen size={14} />
-                    <span class={s.label}>{group.name}</span>
-                    {settings.showNonUnified() && (
-                      <span class={s.sources}>
-                        {sources.map((source) => (
-                          <SourceIcon source={source} size={10} />
-                        ))}
-                      </span>
-                    )}
-                    <span class={s.number}>{group.sessions.length}</span>
-                  </button>
-                </div>
-                <Show when={isOpen()}>
-                  <div class={s.tree}>
-                    <For each={rows()}>
-                      {(entry) => {
-                        if (entry.kind === "workflow")
-                          return (
-                            <WorkflowRow
-                              run={entry.run}
-                              workspaceId={entry.workspaceId}
-                              selected={props.selectedSession?.sessionId}
-                              open={runs().get(entry.run.id)}
-                              toggle={(open) =>
-                                setRuns((previous) => new Map(previous).set(entry.run.id, open))
-                              }
-                              onSelect={props.onSelect}
-                            />
-                          );
-                        const { session } = entry;
-                        return (
-                          <button
-                            class={
-                              props.selectedSession?.sessionId === session.id &&
-                              props.selectedSession.workspaceId === session.workspaceId
-                                ? s.selected[session.source]
-                                : s.item
-                            }
-                            title={SOURCE_LABELS[session.source] + " session"}
-                            onClick={() => props.onSelect(session.workspaceId, session.id)}
-                          >
-                            <SourceIcon source={session.source} size={12} />
-                            <span class={s.label}>{session.title || "Untitled session"}</span>
-                            {entry.launchedWorkflow && (
-                              <span title="Launched a workflow run">
-                                <Workflow size={11} class={ui.sourceText.unified} />
-                              </span>
-                            )}
-                          </button>
-                        );
-                      }}
-                    </For>
-                  </div>
-                </Show>
-              </>
-            );
-          }}
+          {(p) => <ProjectRow item={p()} choose={(e, box) => choose(e, p(), box)} />}
         </For>
       </div>
+      <div
+        role="separator"
+        aria-label="Resize sidebar"
+        aria-orientation="vertical"
+        tabindex={0}
+        class="divider"
+        onPointerDown={(e) => e.currentTarget.setPointerCapture(e.pointerId)}
+        onPointerMove={(e) => {
+          if (e.currentTarget.hasPointerCapture(e.pointerId)) resize(e.clientX);
+        }}
+        onKeyDown={(e) => {
+          if (e.key === "ArrowRight" || e.key === "ArrowLeft")
+            resize(x.prefs().width + (e.key === "ArrowRight" ? 20 : -20));
+        }}
+      />
     </aside>
   );
 }

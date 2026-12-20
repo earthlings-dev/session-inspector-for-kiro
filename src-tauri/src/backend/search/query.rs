@@ -13,8 +13,6 @@ use super::Snippet;
 
 /// Limit excerpts while counting all matches in the ranked window.
 const SNIPPETS_PER_SESSION: usize = 3;
-/// Bound the number of rows SQLite materializes for broad searches.
-const MESSAGE_SCAN_LIMIT: i64 = 800;
 
 /// Quote each prefix term so punctuation cannot introduce FTS5 operators.
 /// Quoted spans remain phrases, including when macOS substitutes typographic quotes.
@@ -68,7 +66,21 @@ pub(in crate::backend) fn search(
     return Ok(SearchResults::default());
   };
   let mut conditions = String::new();
-  let mut binds: Vec<&dyn ToSql> = vec![&expression, &MESSAGE_SCAN_LIMIT];
+  let mut binds: Vec<&dyn ToSql> = vec![&expression];
+  if let Some(ref bounds) = filters.interval {
+    conditions.push_str(" AND COALESCE(t.recorded_at,s.date,0)>=? AND COALESCE(t.recorded_at,s.date,0)<?");
+    for bound in bounds {
+      binds.push(bound);
+    }
+  }
+  if let Some(ref ids) = filters.ids {
+    conditions.push_str(" AND s.session_id IN (SELECT value FROM json_each(?))");
+    binds.push(ids);
+  }
+  if let Some(ref role) = filters.role {
+    conditions.push_str(" AND m.role=?");
+    binds.push(role);
+  }
   if let Some(source) = filters.source.as_ref().filter(|name| !name.is_empty()) {
     conditions.push_str(" AND s.source = ?");
     binds.push(source);
@@ -77,27 +89,22 @@ pub(in crate::backend) fn search(
     conditions.push_str(" AND s.workspace_path = ?");
     binds.push(path);
   }
-  // Rank messages before joining the session metadata so SQLite can use its FTS5 limit
-  // optimization.
+  // Apply all restrictions before ranking so other projects cannot crowd out eligible results.
   let sql = format!(
-    "SELECT t.session_id, t.role, t.score, t.snip,
-                s.source, s.workspace_id, s.workspace_path, s.title, s.model, s.date, s.on_disk
-         FROM (SELECT session_id, role, bm25(messages_fts) AS score,
-                      snippet(messages_fts, 3, '<mark>', '</mark>', '\u{2026}', 12) AS snip
-               FROM messages_fts
-               WHERE messages_fts MATCH ?
-               ORDER BY bm25(messages_fts)
-               LIMIT ?) t
-         JOIN sessions s ON s.session_id = t.session_id
-         WHERE 1=1{conditions}
-         ORDER BY t.score ASC"
+    "SELECT m.session_id,m.role,bm25(messages_fts) AS score,snippet(messages_fts,3,'<mark>','</mark>','…',12),
+                s.source,s.workspace_id,s.workspace_path,s.title,s.model,s.date,s.on_disk,m.msg_index
+         FROM messages_fts m JOIN sessions s ON s.session_id=m.session_id
+         LEFT JOIN message_times t ON t.session_id=m.session_id AND t.msg_index=m.msg_index
+         WHERE messages_fts MATCH ?{conditions}
+         ORDER BY score,m.session_id,m.msg_index"
   );
   let mut statement = conn.prepare(&sql).map_err(|error| error.to_string())?;
   let rows = statement
     .query_map(binds.as_slice(), |row| {
       let snippet = Snippet {
-        role: row.get::<_, Option<String>>(1)?.unwrap_or_default(),
-        text: row.get::<_, Option<String>>(3)?.unwrap_or_default(),
+        position: row.get(11)?,
+        role:     row.get::<_, Option<String>>(1)?.unwrap_or_default(),
+        text:     row.get::<_, Option<String>>(3)?.unwrap_or_default(),
       };
       let hit = SearchHit {
         session_id:     row.get(0)?,
@@ -117,7 +124,8 @@ pub(in crate::backend) fn search(
     .map_err(|error| error.to_string())?;
   let mut order = Vec::new();
   let mut by_session = HashMap::new();
-  for (hit, snippet) in rows.flatten() {
+  for row in rows {
+    let (hit, snippet) = row.map_err(|error| error.to_string())?;
     let entry = by_session.entry(hit.session_id.clone()).or_insert_with(|| {
       order.push(hit.session_id.clone());
       hit
@@ -185,8 +193,9 @@ mod tests {
        ('two','user',0,'needle e'), ('three','user',0,'needle f');",
     )?;
     let mut filters = SearchFilters {
-      source:         Some("unified".into()),
+      source: Some("unified".into()),
       workspace_path: Some("/proj".into()),
+      ..SearchFilters::default()
     };
     let page = search(&conn, "needle", &filters, 1, 0)?;
     equal(page.total, 1)?;
@@ -205,6 +214,31 @@ mod tests {
     let last = search(&conn, "needle", &filters, 2, 2)?;
     equal(last.total, 3)?;
     equal(last.hits.len(), 1)
+  }
+
+  #[test]
+  fn selected_messages_survive_hundreds_of_better_matches_elsewhere() -> TestResult {
+    let conn = db::open_in_memory()?;
+    conn.execute_batch(
+      "INSERT INTO sessions(session_id,source) VALUES('chosen','cli'),('other','cli');
+    WITH RECURSIVE counts(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM counts WHERE n<900)
+    INSERT INTO messages_fts SELECT 'other','user',n,'needle' FROM counts;
+    INSERT INTO messages_fts VALUES ('chosen','user',0,'a needle in a haystack'),('chosen','assistant',1,'other \
+       needle'),('chosen','user',2,'old needle');
+    INSERT INTO message_times VALUES('chosen',0,100),('chosen',1,110),('chosen',2,90);",
+    )?;
+    let filters = SearchFilters {
+      ids: Some(r#"["chosen"]"#.to_owned()),
+      role: Some("user".into()),
+      interval: Some([100, 120]),
+      ..SearchFilters::default()
+    };
+    let found = search(&conn, "needle", &filters, 10, 0)?;
+    let hit = found.hits.first().ok_or("missing selected result")?;
+    equal(
+      (found.total, hit.match_count, hit.snippets.first().map(|snippet| snippet.position)),
+      (1, 1, Some(0)),
+    )
   }
 
   #[test]
