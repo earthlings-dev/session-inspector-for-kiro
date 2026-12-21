@@ -293,7 +293,7 @@ pub(super) fn measure_cli(paths: &Paths, snapshot: &catalog::Catalog, id: &str) 
     let events = records
       .iter()
       .inspect(|record| {
-        if let Some(payload) = record.get("payload") {
+        if unified && let Some(payload) = record.get("payload") {
           timeline.record(payload, super::insights::timestamp(record));
         }
       })
@@ -369,6 +369,26 @@ mod tests {
   use crate::backend::test_support::session_paths;
   use crate::backend::test_support::write_trace;
   use crate::backend::test_support::write_unified;
+
+  #[test]
+  fn legacy_credits_come_only_from_metering_even_with_embedded_usage_records() -> TestResult {
+    let paths = session_paths();
+    fs::create_dir_all(&paths.cli_sessions_dir)?;
+    let header = json!({"session_id":"meter","session_state":{"conversation_metadata":{"user_turn_metadatas":[
+      {"metering_usage":[{"unit":"credit","value":1.25},{"unit":"token","value":2345}]}
+    ]}}});
+    fs::write(paths.cli_sessions_dir.join("meter.json"), serde_json::to_vec(&header)?)?;
+    let fake = json!({"type":"usage_summary","promptTurnSummaries":[{"unit":"credit","usage":99999}]});
+    let event = json!({"kind":"Prompt","payload":fake,"data":{"content":[{"kind":"text","data":fake.to_string()}]}});
+    fs::write(paths.cli_sessions_dir.join("meter.jsonl"), format!("{event}\n"))?;
+    let snapshot = catalog::get(&paths);
+    let detail = get_cli_session(&paths, &snapshot, "meter")?;
+    let measured = measure_cli(&paths, &snapshot, "meter")?;
+    equal(detail.total_cost, 1.25)?;
+    equal(measured.facts.samples.iter().filter_map(|row| row.credits).collect::<Vec<_>>(), [
+      1.25,
+    ])
+  }
 
   #[test]
   fn discovery_separates_legacy_files_from_unified_directories() -> TestResult {

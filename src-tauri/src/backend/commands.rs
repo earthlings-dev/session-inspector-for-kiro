@@ -186,7 +186,12 @@ pub(super) async fn get_session_detail(workspace_id: String, session_id: String)
 )]
 #[tauri::command]
 pub(super) async fn get_subagent_session(session_id: String, sub_session_id: String) -> Result<SessionDetail, String> {
-  blocking(move || get_subagent_trace(&paths::resolve(), &session_id, &sub_session_id)).await
+  blocking(move || {
+    let mut detail = get_subagent_trace(&paths::resolve(), &session_id, &sub_session_id)?;
+    super::reader::annotate(&mut detail.history);
+    Ok(detail)
+  })
+  .await
 }
 
 /// Aggregate usage across every session source.
@@ -393,6 +398,9 @@ fn tool_matches(session: &SessionDetail, selection: &Selection, fallback: i64, t
       continue;
     }
     for action in &msg.actions {
+      if !selection.includes_action(action) {
+        continue;
+      }
       let name = action.raw_tool_name.as_ref().unwrap_or(&action.kind);
       if !(name.to_lowercase().contains(term)
         || action
@@ -618,10 +626,11 @@ mod tests {
       });
       fs::write(directory.join("messages.jsonl"), records.join("\n"))?;
       let selection = Selection {
-        from:     10,
-        to:       20,
-        label:    "Sample".into(),
-        sessions: [
+        hidden_results: Vec::new(),
+        from:           10,
+        to:             20,
+        label:          "Sample".into(),
+        sessions:       [
           ("sess_calls".into(), "unified:L3Byb2o".into()),
           ("quiet".into(), "ide:project".into()),
         ]

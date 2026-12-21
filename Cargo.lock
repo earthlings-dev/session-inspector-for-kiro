@@ -2550,9 +2550,9 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
 name = "plist"
-version = "1.10.5"
+version = "1.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cb7a42747bbcc4374e6922a15040dccacf720e4ce48a77e668f7116b9aa19a0a"
+checksum = "24b7d8d5181a0c291c2d97c98490da4bc3bd8968c4826523d80f6f5b04e60a0e"
 dependencies = [
  "base64 0.23.1",
  "indexmap 2.15.0",
@@ -3481,7 +3481,7 @@ dependencies = [
 [[package]]
 name = "tauri-plugin-log"
 version = "2.10.2"
-source = "git+https://github.com/tauri-apps/plugins-workspace?branch=v2#2f35a31883636d4522bb2e2f26d3389dd5cf0be4"
+source = "git+https://github.com/tauri-apps/plugins-workspace?branch=v2#9ddf9ac0265c4b60e99710bf1f100c26db35eb01"
 dependencies = [
  "android_logger",
  "fern",
@@ -3501,7 +3501,7 @@ dependencies = [
 [[package]]
 name = "tauri-plugin-process"
 version = "2.4.0"
-source = "git+https://github.com/tauri-apps/plugins-workspace?branch=v2#2f35a31883636d4522bb2e2f26d3389dd5cf0be4"
+source = "git+https://github.com/tauri-apps/plugins-workspace?branch=v2#9ddf9ac0265c4b60e99710bf1f100c26db35eb01"
 dependencies = [
  "tauri",
  "tauri-plugin",
@@ -3510,7 +3510,7 @@ dependencies = [
 [[package]]
 name = "tauri-plugin-updater"
 version = "2.14.1"
-source = "git+https://github.com/tauri-apps/plugins-workspace?branch=v2#2f35a31883636d4522bb2e2f26d3389dd5cf0be4"
+source = "git+https://github.com/tauri-apps/plugins-workspace?branch=v2#9ddf9ac0265c4b60e99710bf1f100c26db35eb01"
 dependencies = [
  "base64 0.23.1",
  "dirs",
@@ -3740,16 +3740,16 @@ dependencies = [
 
 [[package]]
 name = "tokio"
-version = "1.54.2"
+version = "1.55.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f7702d3d4e86c25d85d951165f46c3ca888d603a63ed730268bec62f60d67312"
+checksum = "ecb21a858e7bdbe77dd1bc4a733743458aa1264d26f127ee7de297c57de2af1e"
 dependencies = [
  "bytes",
  "libc",
  "mio",
  "pin-project-lite",
  "socket2",
- "windows-sys 0.61.2",
+ "windows-link 0.101.0",
 ]
 
 [[package]]

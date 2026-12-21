@@ -1,6 +1,8 @@
 //! Share one index queue across startup, file notifications, and manual refresh requests.
+use std::collections::BTreeMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::sync::LazyLock;
 use std::time::Duration;
 use std::time::Instant;
@@ -15,6 +17,10 @@ use super::IndexStats;
 use super::indexer;
 use crate::backend::sessions::catalog;
 use crate::backend::sessions::paths;
+use crate::backend::sessions::types::Source;
+
+/// Only source read failures are eligible for file management. Database errors never qualify.
+pub(super) type Failures = BTreeMap<String, (Source, PathBuf, String)>;
 
 /// A full inventory supersedes pending changes. Only an explicit rebuild may remove archives.
 #[derive(Default)]
@@ -84,14 +90,16 @@ pub(in crate::backend) struct Progress {
 /// Completed passes stay in memory for this application lifetime.
 #[derive(Default)]
 struct Queue {
+  /// Files retained for review across partial refreshes.
+  failures: Failures,
   /// Published snapshot.
-  state:   Progress,
+  state:    Progress,
   /// Coalesced changes.
-  next:    Option<Work>,
+  next:     Option<Work>,
   /// Failed reads that can be retried.
-  failed:  HashSet<String>,
+  failed:   HashSet<String>,
   /// Most recent finished runs.
-  history: VecDeque<Progress>,
+  history:  VecDeque<Progress>,
 }
 
 /// Protect scheduling and status together so a completion cannot discard a pending request.
@@ -134,16 +142,20 @@ type Listener<'a> = &'a dyn Fn(&Progress);
 
 /// Accumulate a pass independently of desktop event delivery.
 pub(super) struct Run<'a> {
+  /// Descriptors that failed before the database write.
+  pub failures:   Failures,
+  /// A fresh database has no saved cursors.
+  pub rebuilding: bool,
   /// Counters for the current pass.
-  pub state:  Progress,
+  pub state:      Progress,
   /// Failures for a targeted retry.
-  pub failed: HashSet<String>,
+  pub failed:     HashSet<String>,
   /// Optional delivery target for desktop progress.
-  pub notify: Option<Listener<'a>>,
+  pub notify:     Option<Listener<'a>>,
   /// Start of the pass.
-  pub start:  Instant,
+  pub start:      Instant,
   /// Limit IPC traffic on fast disks.
-  pub last:   Option<Instant>,
+  pub last:       Option<Instant>,
 }
 
 impl<'a> Run<'a> {
@@ -163,6 +175,8 @@ impl<'a> Run<'a> {
       start: Instant::now(),
       last: None,
       failed: HashSet::new(),
+      failures: Failures::new(),
+      rebuilding: false,
     }
   }
   /// Count a failure once even when a session contains many messages.
@@ -246,9 +260,12 @@ impl Queue {
         run.state.stats = Some(stats);
         if work.scan {
           self.failed.clear();
+          self.failures.clear();
         } else {
           self.failed.retain(|id| !work.ids.contains(id));
+          self.failures.retain(|id, _| !work.ids.contains(id));
         }
+        self.failures.append(&mut run.failures);
       }
       Err(error) => run.state.errors.push(error),
     }
@@ -265,6 +282,15 @@ impl Queue {
     self.history.push_front(run.state.clone());
     self.history.truncate(12);
   }
+}
+
+/// Hold off new scheduling while the idle writer's failure list is being reconciled with disk.
+pub(super) fn review<T>(apply: impl FnOnce(&Failures) -> Result<T, String>) -> Result<T, String> {
+  let queue = QUEUE.lock();
+  if queue.state.active {
+    return Err("Wait for indexing to finish before managing failed sessions.".into());
+  }
+  apply(&queue.failures)
 }
 
 /// Start a worker only when the previous worker has released the queue.
@@ -346,6 +372,11 @@ mod tests {
       run.fail(&id.to_string(), "unreadable");
       run.fail(&id.to_string(), "duplicate");
     }
+    let remaining = (Source::Cli, PathBuf::from("3.jsonl"), "missing".to_owned());
+    run.failures.extend([
+      ("2".into(), (Source::Cli, PathBuf::from("2.jsonl"), "invalid".into())),
+      ("3".into(), remaining.clone()),
+    ]);
     equal((run.state.failed, run.state.errors.len()), (22, 20))?;
     equal(run.state.errors.last().map(String::as_str), Some("19 \u{b7} unreadable"))?;
     let scan = Work {
@@ -362,6 +393,7 @@ mod tests {
     equal((queue.state.phase, queue.state.failed), ("Failed", 22))?;
     equal(queue.state.errors.as_slice(), ["database busy"])?;
     equal(&queue.failed, &retry.ids)?;
+    equal(queue.failures.len(), 2)?;
     let one = Work {
       ids: ["2".into()].into(),
       ..Work::default()
@@ -369,10 +401,12 @@ mod tests {
     queue.finish(&one, &mut Run::new(None), Ok(IndexStats::default()));
     equal((queue.state.phase, queue.state.failed), ("Needs attention", 21))?;
     equal(queue.failed.contains("2"), false)?;
+    equal(&queue.failures, &Failures::from([("3".into(), remaining)]))?;
     queue.finish(&scan, &mut Run::new(None), Err("read failed".into()));
     equal((queue.state.phase, queue.state.failed), ("Failed", 21))?;
     queue.finish(&scan, &mut Run::new(None), Ok(IndexStats::default()));
     equal((queue.state.phase, queue.state.failed), ("Up to date", 0))?;
+    equal(queue.failures.is_empty(), true)?;
     equal(queue.history.len(), 5)?;
     equal(queue.history.get(1).map(|state| state.phase), Some("Failed"))
   }

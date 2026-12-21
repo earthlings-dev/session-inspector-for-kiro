@@ -76,10 +76,30 @@ session.facts = {
       },
       tools: [{ name: "readFiles", error: null, repeated: false, state: "success", durationMs: 23 }],
     },
+    { at: date, message: 3, tools: ["exec_command", "write_stdin"].map((name) =>
+      ({ name, state: "success", repeated: false, error: null, durationMs: 55 })) },
+    { at: date, message: 5, tools: [
+      { name: "write_stdin", state: "error", repeated: false, error: "http_forbidden", durationMs: 22 },
+    ] },
   ],
 };
 session.history[0]!.content =
   "## Inspect the package\n\nCheck **all** files.\n\n- Review changes\n- Run tests";
+session.history[2]!.content = "A long message. ".repeat(300) + "End of long message";
+const terminal = { id: 37, message: 3, action: 0 };
+session.history[3] = {
+  role: "assistant",
+  content: "",
+  actions: [
+    { actionType: "runCommand", rawToolName: "exec_command", actionState: "Success", input: { cmd: "build" }, terminal, result: "success" },
+    { actionType: "write_stdin", rawToolName: "write_stdin", actionState: "Success", terminal, result: "success", output: "Building…" },
+  ],
+};
+session.history[5] = {
+  role: "assistant",
+  content: "",
+  actions: [{ actionType: "write_stdin", rawToolName: "write_stdin", actionState: "Error", terminal, result: "http_forbidden", output: "HTTP 403 Forbidden" }],
+};
 const other = {
   ...workspace,
   id: "cli:demo",
@@ -136,6 +156,11 @@ mockIPC(
         return false;
       case "archived_sessions":
         return [];
+      case "review_sessions":
+        return { items: [{ key: "fixture", id: "example", source: "cli", metadata: "example.json", transcript: "example.jsonl",
+          hasTranscript: false, pruned: false, reason: "Missing transcript" }], completed: [], issues: [] };
+      case "manage_failed_sessions":
+        return { items: [], completed: ["example"], issues: [] };
       case "conversation": {
         const prefix = (args as { previous?: number }).previous ?? 0;
         return structuredClone({
@@ -152,8 +177,9 @@ mockIPC(
           outputs: [],
         }));
       case "find_messages": {
-        const { query, types, errors } = args as { query: string; types: string[]; errors: boolean };
-        return session.history.flatMap((entry, i) => (matchEntry(entry, query, types, errors) ? [i] : []));
+        const { query, types, errors, hiddenResults } = args as { query: string; types: string[]; errors: boolean; hiddenResults: string[] };
+        return session.history.flatMap((entry, i) => (matchEntry(entry, query, types, errors,
+          (key) => !hiddenResults.includes(key)) ? [i] : []));
       }
       case "index_status":
         paused = (args as { paused?: boolean }).paused ?? paused;

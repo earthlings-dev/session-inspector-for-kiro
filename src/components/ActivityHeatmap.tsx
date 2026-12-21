@@ -23,7 +23,7 @@ function description(bucket: Bucket, metric: string) {
     (metric === "Active time" && value !== null ? formatDuration(value) : count(value)) +
     " " +
     metric.toLowerCase() +
-    (metric === "Sessions" ? "" : " · " + bucket.sessions.size + " sessions")
+    (metric === "Sessions" ? "" : " · " + count(bucket.sessions.size) + " sessions")
   );
 }
 function drill(bucket: Bucket, x: ReturnType<typeof useInspector>) {
@@ -32,7 +32,7 @@ function drill(bucket: Bucket, x: ReturnType<typeof useInspector>) {
 }
 export function ActivityHeatmap(props: { calendar: CalendarData }) {
   const x = useInspector();
-  const metric = () => x.prefs().metric;
+  const metric = () => x.prefs().metric === "Tokens" && !x.hasTokens() ? "Sessions" : x.prefs().metric;
   const [detail, setDetail] = createSignal("");
   const [pattern, setPattern] = createSignal(false);
   const [chosen, choose] = createSignal<number | null>(null);
@@ -100,7 +100,7 @@ export function ActivityHeatmap(props: { calendar: CalendarData }) {
       count(b.messages ?? 0) +
       " messages · " +
       ["Executions", "Tokens", "Credits", "Failures"]
-        .filter((m) => pattern() || m !== metric())
+        .filter((m) => (m !== "Tokens" || x.hasTokens()) && (pattern() || m !== metric()))
         .map((m) => count(amount(b, m)) + " " + m.toLowerCase())
         .join(" · ")
     );
@@ -133,7 +133,7 @@ export function ActivityHeatmap(props: { calendar: CalendarData }) {
               setDetail("");
             }}
           >
-            {metrics.map((m) => (
+            {metrics.filter((m) => m !== "Tokens" || x.hasTokens()).map((m) => (
               <option>{m}</option>
             ))}
           </select>
@@ -200,7 +200,7 @@ export function ActivityHeatmap(props: { calendar: CalendarData }) {
           {palette.map((color) => (
             <span class="dot" style={{ background: color }} />
           ))}{" "}
-          {metric() === "Active time" ? formatDuration(layout().max) : count(layout().max, true)} · Hatched =
+          {metric() === "Active time" ? formatDuration(layout().max) : count(layout().max)} · Hatched =
           missing
         </span>
       </div>
@@ -249,7 +249,9 @@ export function Trend(props: { calendar: CalendarData; tokens: boolean }) {
               setHint("");
             }}
           >
-            {["Input / output", ...metrics, "Cache", "Stream estimate"].map((name) => (
+            {["Input / output", ...metrics, "Cache", "Stream estimate"].filter((name) =>
+              name === "Stream estimate" ? !!x.report().stats.streamEstimate :
+                x.hasTokens() || !["Tokens", "Input / output", "Cache"].includes(name)).map((name) => (
               <option>{name}</option>
             ))}
           </select>
@@ -264,7 +266,7 @@ export function Trend(props: { calendar: CalendarData; tokens: boolean }) {
         }
       >
         <small>
-          {hint() || "Peak · " + (choice() === "Active time" ? formatDuration(peak()) : count(peak(), true))}
+          {hint() || "Peak · " + (choice() === "Active time" ? formatDuration(peak()) : count(peak()))}
         </small>
         <div class="chartBars">
           <For each={timeline().buckets}>

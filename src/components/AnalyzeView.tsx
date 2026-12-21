@@ -27,7 +27,7 @@ const VOICES: { value: AnalysisVoice; label: string }[] = [
 export function AnalyzeView() {
   const x = useInspector();
   const live = () => x.scope().rows.filter((r) => !r.archived);
-  const label = () => rangeLabel(x.scope().range) + " · " + live().length + " sessions";
+  const label = () => rangeLabel(x.scope().range) + " · " + count(live().length) + " sessions";
   const { analysis } = useApplication();
   const [openError, setOpenError] = createSignal("");
   const [opened, setOpened] = createSignal("");
@@ -58,7 +58,7 @@ export function AnalyzeView() {
         </h3>
         <p class="muted">
           The global filters select sessions for this report. Archived snippets stay out of reports.{" "}
-          {count(x.scope().stats.tokens)} tokens · {count(x.scope().stats.credits)} credits.
+          {x.hasTokens() ? count(x.scope().stats.tokens) + " tokens · " : ""}{count(x.scope().stats.credits)} credits.
         </p>
         <h3 class={ui.sectionTitle}>Voice</h3>
         <div class={s.choices}>
@@ -82,6 +82,7 @@ export function AnalyzeView() {
               to: Math.min(x.scope().range.to, Date.now() + 1),
               label: label(),
               sessions: Object.fromEntries(live().map((r) => [r.id, r.workspaceId])),
+              hiddenResults: x.hiddenResults(),
             })
           }
         >

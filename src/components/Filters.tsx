@@ -12,6 +12,7 @@ import {
 } from "@lucide/solid";
 import { useInspector, panelNames } from "../lib/inspector";
 import {
+  count,
   dateKey,
   defaults,
   limits,
@@ -19,10 +20,13 @@ import {
   normalize,
   periods,
   rangeLabel,
+  resultFilter,
+  resultLabel,
   type Period,
   type Rule,
 } from "../lib/scope";
 import { labels } from "./Tabs";
+import { formatCount } from "../lib/format";
 import { eligible, type Filters as Criteria } from "../lib/scope";
 import { ALL_SOURCES, SOURCE_LABELS } from "../lib/source";
 import * as ui from "../styles/base.css.ts";
@@ -30,6 +34,7 @@ import * as ui from "../styles/base.css.ts";
 const permissions = ["Auto", "Accept edits", "Manual", "Mixed", "Unknown"];
 const titles = {
   rules: "Project path rules",
+  results: "Tool result rules",
   filters: "More filters",
   projects: "Select projects",
   organize: "Organize projects",
@@ -40,13 +45,20 @@ const titles = {
 };
 function Rules() {
   const x = useInspector();
-  const blank = (): Rule => ({ action: "exclude", operator: "directory", value: "", enabled: true });
-  const [draft, setDraft] = createSignal(x.filters().rules.length ? x.filters().rules : [blank()]);
+  const results = x.panel() === "results";
+  const blank = (): Rule => ({ action: "exclude", operator: results ? "exact" : "directory", value: "", enabled: true });
+  const original = results ? x.filters().resultRules ?? [] : x.filters().rules;
+  const [draft, setDraft] = createSignal(original.length ? original : [blank()]);
+  const classes = createMemo(() => [...x.resultClasses()].sort((a,b) => b[1] - a[1]));
+  function matching(rules: Rule[]) {
+    const accept = resultFilter(rules);
+    return classes().reduce((n, [key, amount]) => n + (!accept || accept(key) ? amount : 0), 0);
+  }
   const patch = (i: number, p: Partial<Rule>) =>
     setDraft((rows) => rows.map((r, j) => (i === j ? { ...r, ...p } : r)));
   const operators = {
     directory: "Directory and descendants",
-    exact: "Exact path",
+    exact: results ? "Exact result" : "Exact path",
     prefix: "Starts with",
     contains: "Contains",
     glob: "Glob pattern",
@@ -58,9 +70,19 @@ function Rules() {
   return (
     <>
       <p class="muted">
-        Include any matching directory, then apply exclusions to the original paths. Disabled rules stay
-        saved.
+        {results ? "Match result categories across reports, tool search, and conversations. Exclusions win. Other calls and recorded charges stay in the session."
+          : "Include any matching directory, then apply exclusions to the original paths. Disabled rules stay saved."}
       </p>
+      <Show when={results}>
+        <div class="pills">
+          <For each={classes()}>{([key, amount]) => (
+            <button class="pill" title="Exclude this result" onClick={() =>
+              setDraft((rows) => [...rows.filter((r) => r.value.trim()), { ...blank(), value: resultLabel(key) }])}>
+              − {resultLabel(key)} · {count(amount)}
+            </button>
+          )}</For>
+        </div>
+      </Show>
       <For each={draft()} keyed={false}>
         {(rule, i) => {
           const preview = createMemo(() => x.data().workspaces.filter((w) => matches(w.path, rule())));
@@ -86,7 +108,7 @@ function Rules() {
                   value={rule().operator}
                   onChange={(e) => patch(i, { operator: e.currentTarget.value as Rule["operator"] })}
                 >
-                  {Object.entries(operators).map(([k, v]) => (
+                  {Object.entries(operators).filter(([k]) => !results || k !== "directory").map(([k, v]) => (
                     <option value={k}>{v}</option>
                   ))}
                 </select>
@@ -100,23 +122,24 @@ function Rules() {
               </div>
               <input
                 class={ui.input}
-                aria-label="Project path"
+                aria-label={results ? "Tool result category" : "Project path"}
                 list="path-options"
                 value={rule().value}
-                placeholder={rule().operator === "glob" ? "**/build/**" : "/projects/example"}
+                placeholder={results ? "http forbidden" : rule().operator === "glob" ? "**/build/**" : "/projects/example"}
                 onInput={(e) => patch(i, { value: e.currentTarget.value })}
               />
               <span class="muted">
-                {new Set(preview().map((w) => normalize(w.path))).size} projects ·{" "}
-                {preview().reduce((n, w) => n + w.sessions.length, 0)} sessions match
+                {results ? count(rule().value.trim() ? matching([{ ...rule(), action: "include", enabled: true }]) : 0) + " results match"
+                  : count(new Set(preview().map((w) => normalize(w.path))).size) + " projects · " +
+                    count(preview().reduce((n, w) => n + w.sessions.length, 0)) + " sessions match"}
               </span>
             </div>
           );
         }}
       </For>
-      <small class="muted">{previewTotal()} sessions after combining path rules</small>
+      <small class="muted">{results ? formatCount(matching(draft()), "result") + " after combining rules" : formatCount(previewTotal(), "session") + " after combining path rules"}</small>
       <datalist id="path-options">
-        {x.paths().map((path) => (
+        {(results ? classes().map(([key]) => resultLabel(key)) : x.paths()).map((path) => (
           <option value={path} />
         ))}
       </datalist>
@@ -127,7 +150,8 @@ function Rules() {
         <button
           class="primary"
           onClick={() => {
-            x.filter({ rules: draft().filter((r) => r.value.trim()) });
+            const rules = draft().filter((r) => r.value.trim());
+            x.filter(results ? { resultRules: rules } : { rules });
             x.setPanel(null);
           }}
         >
@@ -179,7 +203,7 @@ function More() {
           </label>
         ))}
       </div>
-      {limits.map((key) => (
+      {limits.filter((key) => key !== "tokens" || x.hasTokens() || f().limits.tokens.some(Boolean)).map((key) => (
         <div class="line rule">
           <strong class="capitalize grow">{key}</strong>
           {(["Min", "Max"] as const).map((label, i) => (
@@ -200,7 +224,8 @@ function More() {
         </div>
       ))}
       <div class="pairs">
-        {(Object.keys(switches) as (keyof typeof switches)[]).map((key) => (
+        {(Object.keys(switches) as (keyof typeof switches)[]).filter((key) =>
+          key !== "missingTokens" || x.hasTokens() || f().missingTokens).map((key) => (
           <label class="line">
             <input
               type="checkbox"
@@ -212,7 +237,7 @@ function More() {
         ))}
       </div>
       <div class="between">
-        <span class="muted">{x.scope().rows.length} matching sessions</span>
+        <span class="muted">{count(x.scope().rows.length)} matching sessions</span>
         <button class="primary" onClick={() => x.setPanel(null)}>
           Done
         </button>
@@ -251,7 +276,7 @@ function Projects(props: { merge: boolean }) {
         onInput={(e) => setQuery(e.currentTarget.value)}
       />
       <div class="between">
-        <span>{members().length} selected</span>
+        <span>{count(members().length)} selected</span>
         <div class="line">
           <button class="control" onClick={() => setMembers(available())}>
             Select visible
@@ -328,9 +353,7 @@ function Views() {
             <button
               class="link"
               onClick={() => {
-                x.save(item);
-                x.setPage(0);
-                x.setPanel(null);
+                x.applyView(item);
               }}
             >
               {item.name}
@@ -355,7 +378,7 @@ function Views() {
               x.setPanel(null);
             }}
           >
-            {periods[f.period]} · {f.paths.length || "All"} paths · {f.rules.length} rules ·{" "}
+            {f.period === "custom" ? f.start + " – " + f.end : periods[f.period]} · {f.paths.length ? count(f.paths.length) : "All"} paths · {count(f.rules.length + (f.resultRules?.length ?? 0))} rules ·{" "}
             {f.model || f.agent || f.permission || f.source || "All formats"}
           </button>
         )}
@@ -364,7 +387,7 @@ function Views() {
       <For each={x.groups()} fallback={<span class="muted">No custom groups yet.</span>}>
         {(group) => (
           <button class="control" onClick={() => x.organize(group)}>
-            {group.name} · {group.paths.length} paths
+            {group.name} · {count(group.paths.length)} paths
           </button>
         )}
       </For>
@@ -403,7 +426,7 @@ function Overlay() {
           <Match when={x.panel() === "palette"}>
             <Palette />
           </Match>
-          <Match when={x.panel() === "rules"}>
+          <Match when={x.panel() === "rules" || x.panel() === "results"}>
             <Rules />
           </Match>
           <Match when={x.panel() === "filters"}>
@@ -444,7 +467,7 @@ function Palette() {
   const options = createMemo(() => {
     const q = text().toLowerCase().trim();
     return [
-      ...Object.entries(labels).map(([label, name]) => ({
+      ...Object.entries(labels).filter(([key]) => key !== "tokens" || x.hasTokens()).map(([label, name]) => ({
         name,
         go: () => (label === "session" ? x.showSessions() : x.navigate(label as keyof typeof labels)),
       })),
@@ -501,11 +524,15 @@ function ActiveFilters() {
       items: { title: string; patch: Partial<Criteria> }[] = [];
     if (f.paths.length)
       items.push({
-        title: f.paths.length + (f.paths.length === 1 ? " path" : " paths"),
+        title: count(f.paths.length) + (f.paths.length === 1 ? " path" : " paths"),
         patch: { paths: [] },
       });
     if (f.rules.some((r) => r.enabled))
       items.push({ title: "Path rules", patch: { rules: f.rules.map((r) => ({ ...r, enabled: false })) } });
+    for (const rule of f.resultRules ?? []) if (rule.enabled)
+      items.push({ title: rule.action + " · " + rule.value, patch: {
+        resultRules: f.resultRules!.map((r) => r === rule ? { ...r, enabled: false } : r),
+      } });
     for (const key of ["model", "agent", "permission", "status", "tool", "source"] as const)
       if (f[key]) items.push({ title: key + " · " + f[key], patch: { [key]: "" } });
     for (const key of ["failure", "workflow", "subagent", "missingTokens"] as const)
@@ -522,7 +549,7 @@ function ActiveFilters() {
     for (const key of limits)
       if (f.limits[key].some(Boolean))
         items.push({
-          title: key + " " + f.limits[key].join("–"),
+          title: key + " " + f.limits[key].map((v) => v ? count(Number(v)) : "").join("–"),
           patch: { limits: { ...f.limits, [key]: ["", ""] } },
         });
     return items;
@@ -553,11 +580,11 @@ function ActiveFilters() {
           )}
         </For>
         <span class="muted">
-          {x.scope().rows.length.toLocaleString()} of{" "}
-          {(
+          {count(x.scope().rows.length)} of{" "}
+          {count(
             x.data().workspaces.reduce((n, w) => n + w.sessions.length, 0) + x.data().archives.length
-          ).toLocaleString()}{" "}
-          sessions · {x.scope().selected.length} {x.scope().selected.length === 1 ? "project" : "projects"}
+          )}{" "}
+          sessions · {count(x.scope().selected.length)} {x.scope().selected.length === 1 ? "project" : "projects"}
         </span>
         <Show when={saved()}>
           <span>
@@ -638,7 +665,7 @@ export function Filters() {
         </div>
         <button class="control" onClick={() => x.setPanel("projects")}>
           <Folder size={14} />
-          {f().paths.length ? x.scope().selected.length + " selected" : "All projects"}
+          {f().paths.length ? count(x.scope().selected.length) + " selected" : "All projects"}
         </button>
         <select
           aria-label="Session format"
@@ -661,7 +688,10 @@ export function Filters() {
           ))}
         </select>
         <button class="control" onClick={() => x.setPanel("rules")}>
-          Path rules · {f().rules.filter((r) => r.enabled).length}
+          Path rules · {count(f().rules.filter((r) => r.enabled).length)}
+        </button>
+        <button class="control" onClick={() => x.setPanel("results")}>
+          Tool results · {count(f().resultRules?.filter((r) => r.enabled).length ?? 0)}
         </button>
         <button class="control" onClick={() => x.setPanel("filters")}>
           <SlidersHorizontal size={14} />

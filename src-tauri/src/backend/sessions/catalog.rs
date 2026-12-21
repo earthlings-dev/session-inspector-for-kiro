@@ -2,6 +2,7 @@
 
 use std::cmp::Reverse;
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::fs;
 use std::mem;
 use std::path::Path;
@@ -151,7 +152,6 @@ impl Catalog {
         }
         Parsed::Cli(session) => {
           let pos = snapshot.cli.len();
-          snapshot.workspaces.entry(session.cwd.clone()).or_default().push(pos);
           snapshot.cli.push(*session);
           pos
         }
@@ -161,15 +161,22 @@ impl Catalog {
         index,
       })]);
     }
-    snapshot.ids.extend(
-      snapshot
-        .cli
-        .iter()
-        .enumerate()
-        .rev()
-        .map(|(pos, session)| (session.session_id.clone(), pos)),
-    );
+    for (pos, session) in snapshot.cli.iter().enumerate() {
+      if let Entry::Vacant(key) = snapshot.ids.entry(session.session_id.clone()) {
+        let _position = key.insert(pos);
+        snapshot.workspaces.entry(session.cwd.clone()).or_default().push(pos);
+      }
+    }
     snapshot
+  }
+
+  /// The reader, index, and reports must agree on the one header that owns each session ID.
+  pub(in crate::backend) fn distinct(&self) -> impl Iterator<Item = &CliSessionMeta> {
+    self
+      .cli
+      .iter()
+      .enumerate()
+      .filter_map(|(position, session)| (self.ids.get(&session.session_id) == Some(&position)).then_some(session))
   }
 
   /// Lookup uses the first header across both CLI formats.
@@ -200,7 +207,7 @@ impl Catalog {
   )]
   pub(super) fn selected(&self, path: Option<&str>) -> Vec<&CliSessionMeta> {
     path.map_or_else(
-      || self.cli.iter().collect(),
+      || self.distinct().collect(),
       |key| {
         self
           .workspaces
@@ -228,7 +235,7 @@ impl Catalog {
         .workflows
         .push(entry.1.clone());
     }
-    for session in &snapshot.cli {
+    for session in snapshot.distinct() {
       let source = Source::for_cli_version(session.version);
       let path = if session.cwd.is_empty() {
         "(unknown)"
@@ -403,7 +410,9 @@ mod tests {
     invalidate(&paths);
     let refreshed = get(&paths);
     equal(refreshed.find("same").map(|meta| meta.title.as_str()), Some("Legacy"))?;
-    equal(refreshed.cli.len(), 2)
+    equal(refreshed.cli.len(), 2)?;
+    equal(refreshed.selected(None).len(), 1)?;
+    equal(refreshed.groups(&paths).iter().map(|ws| ws.sessions.len()).sum::<usize>(), 1)
   }
 
   #[test]

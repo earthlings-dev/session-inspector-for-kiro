@@ -1,6 +1,6 @@
 /** Navigation uses the filtered project list. Expanding a folder never changes the selection, and each session opens through its original workspace. */
 import { createMemo, createSignal, For, Show } from "solid-js";
-import { ChevronRight, Folder, Workflow, MoreHorizontal, ArrowDown, ArrowUp, Pin } from "@lucide/solid";
+import { ChevronDown, ChevronRight, Folder, Workflow, MoreHorizontal, ArrowDown, ArrowUp, Pin } from "@lucide/solid";
 import type { WorkflowNode, WorkflowRun } from "../App";
 import { ScrollIndicator } from "./ScrollIndicator";
 import { CopyText } from "./Markdown";
@@ -72,13 +72,13 @@ function WorkflowRow(
         class={s.item}
         aria-expanded={expanded() ? "true" : "false"}
         onClick={() => props.toggle(!expanded())}
-        title={`Workflow run · ${statusLabel(props.run.status)} · ${completed}/${leaves.length} steps completed`}
+        title={`Workflow run · ${statusLabel(props.run.status)} · ${count(completed)}/${count(leaves.length)} steps completed`}
       >
         <ChevronRight size={12} class={s.disclosure({ open: expanded() })} />
         <Workflow size={12} class={ui.sourceText.unified} />
         <span class={s.label}>{props.run.name}</span>
         <span class={s.number}>
-          {completed}/{leaves.length}
+          {count(completed)}/{count(leaves.length)}
         </span>
         <WorkflowStatusIcon status={props.run.status} />
       </button>
@@ -118,16 +118,16 @@ function sortValue(row: Project | Row, key: Sort) {
     case "sessions":
     case "name":
       return "stats" in row
-        ? count(row.stats.sessions, true) + (row.stats.sessions === 1 ? " session" : " sessions")
-        : count(stats.messages, true) + " msgs";
+        ? count(row.stats.sessions) + (row.stats.sessions === 1 ? " session" : " sessions")
+        : count(stats.messages) + " msgs";
     case "credits":
-      return count(stats.credits, true) + " cr";
+      return count(stats.credits) + " cr";
     case "tokens":
-      return count(stats.tokens, true) + " tok";
+      return count(stats.tokens) + " tok";
     case "messages":
-      return count(stats.messages, true) + " msgs";
+      return count(stats.messages) + " msgs";
     case "failures":
-      return count(stats.failures, true) + " failed";
+      return count(stats.failures) + " failed";
   }
 }
 export function SortControl(props: { which: "projects" | "sessions" }) {
@@ -142,7 +142,8 @@ export function SortControl(props: { which: "projects" | "sessions" }) {
         onChange={(e) => update({ ...order(), by: e.currentTarget.value as Sort })}
       >
         {Object.entries(sortNames)
-          .filter(([key]) => props.which === "projects" || key !== "sessions")
+          .filter(([key]) => (props.which === "projects" || key !== "sessions") &&
+            (key !== "tokens" || x.hasTokens() || order().by === key))
           .map(([key, label]) => (
             <option value={key}>{label}</option>
           ))}
@@ -160,7 +161,13 @@ export function SortControl(props: { which: "projects" | "sessions" }) {
 function ProjectRow(props: { item: Project; choose: (e: MouseEvent, checkbox: boolean) => void }) {
   const x = useInspector(),
     p = () => props.item;
-  const [menu, setMenu] = createSignal(false);
+  let menu!: HTMLDivElement;
+  function showMenu(left: number, top: number) {
+    if (!menu.isConnected) return;
+    if (!menu.matches(":popover-open")) menu.showPopover();
+    menu.style.left = Math.max(6, Math.min(left, window.innerWidth - menu.offsetWidth - 8)) + "px";
+    menu.style.top = Math.max(6, Math.min(top, window.innerHeight - menu.offsetHeight - 8)) + "px";
+  }
   const [limit, setLimit] = createSignal(100);
   const open = () => x.expanded().has(p().key);
   const selection = createMemo(() => p().paths.filter((path) => x.filters().paths.includes(path)));
@@ -178,20 +185,23 @@ function ProjectRow(props: { item: Project; choose: (e: MouseEvent, checkbox: bo
     return p().rows.filter((row) => !steps.has(row.id));
   });
   return (
-    <div
-      onContextMenu={(e) => {
-        e.preventDefault();
-        setMenu(true);
-      }}
-    >
-      <div class={"projectRow" + (checked() || partial() ? " checked" : "")}>
+    <div>
+      <div class={"projectRow" + (checked() || partial() ? " checked" : "")}
+        onPointerUp={(e) => {
+          // On Linux the contextmenu event can precede the release that dismisses a popover.
+          if (e.button === 2) requestAnimationFrame(() => showMenu(e.clientX, e.clientY));
+        }}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          if (!(e.buttons & 2)) showMenu(e.clientX, e.clientY);
+        }}>
         <button
           class="icon"
           aria-expanded={open() ? "true" : "false"}
-          aria-label={"Expand " + p().name}
+          aria-label={(open() ? "Collapse " : "Expand ") + p().name}
           onClick={toggle}
         >
-          <ChevronRight size={14} class={s.disclosure({ open: open() })} />
+          {open() ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
         </button>
         <input
           aria-label={"Select " + p().name}
@@ -207,9 +217,9 @@ function ProjectRow(props: { item: Project; choose: (e: MouseEvent, checkbox: bo
           <small class="projectPath">
             {p().paths.length === 1
               ? p().paths[0]
-              : p().paths.length +
+              : count(p().paths.length) +
                 " directories" +
-                (selection().length ? " · " + selection().length + " selected" : "")}
+                (selection().length ? " · " + count(selection().length) + " selected" : "")}
           </small>
           <span class="figure">{sortValue(p(), x.prefs().projects.by)}</span>
         </button>
@@ -218,45 +228,42 @@ function ProjectRow(props: { item: Project; choose: (e: MouseEvent, checkbox: bo
             <CopyText text={p().paths[0]!} label="Copy path" />
           </span>
         </Show>
-        <button class="icon" aria-label={"Organize " + p().name} onClick={() => setMenu(!menu())}>
+        <button class="icon" aria-label={"Organize " + p().name} aria-haspopup="true" onClick={(e) => {
+          const bounds = e.currentTarget.getBoundingClientRect();
+          showMenu(bounds.left, bounds.bottom);
+        }}>
           <MoreHorizontal size={14} />
         </button>
       </div>
-      <Show when={menu()}>
-        <div class="stack menu">
-          <For each={p().paths}>
-            {(path) => (
-              <div class="line muted pathText">
-                {path}
-                <CopyText text={path} label="Copy path" />
-              </div>
-            )}
-          </For>
+        <div ref={(el) => { menu = el; }} popover="auto" class="projectMenu settingsMenu"
+          onClick={() => menu.hidePopover()}>
+          <strong>{p().name}</strong>
+          <button onClick={() => x.organize(null, [...new Set([...x.filters().paths, ...p().paths])])}>
+            {x.filters().paths.length ? "Merge with selection…" : "Merge with…"}
+          </button>
+          <button onClick={() => x.organize(alias() ?? { name: p().name, paths: p().paths })}>
+            Rename…
+          </button>
           <button
-            class="control"
             onClick={() => {
               x.save({
                 pins: pinned()
                   ? x.prefs().pins.filter((path) => !p().paths.includes(path))
                   : [...x.prefs().pins, ...p().paths],
               });
-              setMenu(false);
             }}
           >
             {pinned() ? "Unpin" : "Pin to top"}
           </button>
           <button
-            class="control"
             onClick={() => {
               x.navigate("projects");
-              x.organize(alias() ?? { name: p().name, paths: p().paths });
-              setMenu(false);
+              x.setManagement((v) => ({ ...v, term: p().name, scoped: selection().length > 0 }));
             }}
           >
             Manage project
           </button>
           <button
-            class="control"
             onClick={() =>
               x.filter({
                 rules: [
@@ -273,11 +280,7 @@ function ProjectRow(props: { item: Project; choose: (e: MouseEvent, checkbox: bo
           >
             Exclude project
           </button>
-          <button class="quiet" onClick={() => setMenu(false)}>
-            Cancel
-          </button>
         </div>
-      </Show>
       <Show when={open()}>
         <div class={s.tree}>
           <Show when={p().paths.length > 1}>
@@ -408,7 +411,7 @@ export function Sidebar() {
             disabled={!visible().length}
             onClick={() => x.selectPaths(visible().flatMap((p) => p.paths))}
           >
-            Select {visible().length} matching
+            Select {count(visible().length)} matching
           </button>
           <Show when={x.filters().paths.length}>
             <button class="quiet" onClick={() => x.selectPaths([])}>
@@ -419,14 +422,17 @@ export function Sidebar() {
         <div class="between muted">
           <span>
             {x.filters().paths.length
-              ? x.scope().selected.length + " selected"
-              : x.scope().projects.length + (x.scope().projects.length === 1 ? " project" : " projects")}{" "}
+              ? count(x.scope().selected.length) + " selected"
+              : count(x.scope().projects.length) + (x.scope().projects.length === 1 ? " project" : " projects")}{" "}
             · {count(x.scope().rows.length)} {x.scope().rows.length === 1 ? "session" : "sessions"}
           </span>
           <button class="control" onClick={() => x.navigate("projects")}>
             Manage
           </button>
         </div>
+        <Show when={x.filters().paths.length > 1}>
+          <button class="control" onClick={() => x.organize(null, x.filters().paths)}>Merge selected projects…</button>
+        </Show>
         <div class="between muted">
           Session order
           <SortControl which="sessions" />

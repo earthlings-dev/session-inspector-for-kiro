@@ -30,13 +30,16 @@ use crate::backend::sessions::types::SessionDetail;
 #[derive(Debug, Serialize, Deserialize)]
 pub(super) struct Selection {
   /// Inclusive start time.
-  pub from:     i64,
+  pub from:           i64,
   /// Exclusive end time.
-  pub to:       i64,
+  pub to:             i64,
   /// Display name of the reporting period.
-  pub label:    String,
+  pub label:          String,
   /// Original workspace and session identities.
-  pub sessions: BTreeMap<String, String>,
+  pub sessions:       BTreeMap<String, String>,
+  /// Result categories excluded by the desktop at the start of the analysis.
+  #[serde(default, rename = "hiddenResults")]
+  pub hidden_results: Vec<String>,
 }
 
 impl Selection {
@@ -51,6 +54,11 @@ impl Selection {
     let includes = |time: Option<i64>| (self.from..self.to).contains(&time.unwrap_or(activity));
     detail.facts.samples.retain(|sample| includes(sample.at));
     detail.history.retain(|msg| includes(msg.at));
+    if !self.hidden_results.is_empty() {
+      for message in &mut detail.history {
+        message.actions.retain(|action| self.includes_action(action));
+      }
+    }
     detail.total_cost = detail.facts.samples.iter().filter_map(|sample| sample.credits).sum();
     detail.duration_ms = Some(
       detail
@@ -88,6 +96,15 @@ impl Selection {
     .into_iter()
     .flatten()
     .collect()
+  }
+
+  /// Tool search and report generation share the same recorded result categories.
+  pub(super) fn includes_action(&self, action: &Action) -> bool {
+    if self.hidden_results.is_empty() {
+      return true;
+    }
+    let category = ToolState::from(action).label();
+    !self.hidden_results.iter().any(|hidden| hidden == category)
   }
 
   /// Keep the seed and MCP overview on the same interval.
@@ -164,7 +181,7 @@ struct Located<'a> {
 /// Select session headers before reading large transcripts.
 fn located_since(snapshot: &catalog::Catalog, cutoff: i64) -> Vec<Located<'_>> {
   let mut selected = Vec::new();
-  for metadata in &snapshot.cli {
+  for metadata in snapshot.distinct() {
     let activity = metadata.activity();
     if activity >= cutoff {
       selected.push(Located {
@@ -235,6 +252,18 @@ impl From<&Action> for ToolState {
       Self::Pending
     } else {
       Self::Unknown
+    }
+  }
+}
+
+impl ToolState {
+  /// Stable result key used by the desktop and scoped tools.
+  pub(super) const fn label(&self) -> &'static str {
+    match *self {
+      Self::Success => "success",
+      Self::Error(class) => class,
+      Self::Pending => "pending",
+      Self::Unknown => "unknown",
     }
   }
 }
@@ -781,13 +810,50 @@ mod tests {
   }
 
   #[test]
+  fn selected_report_filters_only_matching_tool_results_and_preserves_charges() -> TestResult {
+    let paths = session_paths();
+    let id = "sess_results";
+    write_unified(
+      &paths.cli_v3_sessions_dir.join("ws").join(id),
+      &json!({"id":id,"workspacePaths":["/work"],"createdAt":"1970-01-01T00:00:01Z"}),
+      &[
+        json!({"type":"tool_call","toolCallId":"one","toolName":"fetch"}),
+        json!({"type":"tool_result","toolCallId":"one","success":false,"content":"HTTP 403"}),
+        json!({"type":"tool_call","toolCallId":"two","toolName":"fetch"}),
+        json!({"type":"tool_result","toolCallId":"two","success":false,"content":"HTTP 401"}),
+        json!({"type":"tool_call","toolCallId":"three","toolName":"fetch"}),
+        json!({"type":"tool_result","toolCallId":"three","success":false,"content":"timeout"}),
+        json!({"type":"tool_call","toolCallId":"four","toolName":"fetch"}),
+        json!({"type":"tool_result","toolCallId":"four","success":true,"content":"ok"}),
+        json!({"type":"usage_summary","promptTurnSummaries":[{"unit":"credit","usage":1.25}]}),
+      ],
+    )?;
+    let mut scope = Selection {
+      from:           1000,
+      to:             2000,
+      label:          "Selected".into(),
+      sessions:       [(id.into(), "unified:L3dvcms".into())].into(),
+      hidden_results: vec!["http_forbidden".into(), "http_unauthorized".into()],
+    };
+    let filtered = scope.overview(&paths);
+    equal((filtered.tool_calls, filtered.tool_failures, filtered.total_cost), (2, 1, 1.25))?;
+    equal(filtered.error_categories, BTreeMap::from([("timeout".into(), 1)]))?;
+    let fetch = filtered.tool_usage.get("fetch").ok_or("missing visible calls")?;
+    equal((fetch.calls, fetch.success, fetch.error), (2, 1, 1))?;
+    scope.hidden_results.clear();
+    let all = scope.overview(&paths);
+    equal((all.tool_calls, all.tool_failures, all.total_cost), (4, 3, 1.25))
+  }
+
+  #[test]
   fn selected_overview_counts_measured_zeroes_and_skips_missing_token_totals() -> TestResult {
     let paths = session_paths();
     let mut scope = Selection {
-      from:     1000,
-      to:       2000,
-      label:    "Custom range".into(),
-      sessions: BTreeMap::new(),
+      hidden_results: Vec::new(),
+      from:           1000,
+      to:             2000,
+      label:          "Custom range".into(),
+      sessions:       BTreeMap::new(),
     };
     for (id, usage) in [
       ("sess_measured", json!({"inputTokens":72,"outputTokens":8,"cachedInputTokens":10})),

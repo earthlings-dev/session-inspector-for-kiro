@@ -10,7 +10,7 @@ pub(super) mod live;
 mod metrics;
 pub(super) mod paths;
 pub(super) mod types;
-mod util;
+pub(super) mod util;
 mod workflow;
 
 use std::fs::Metadata;

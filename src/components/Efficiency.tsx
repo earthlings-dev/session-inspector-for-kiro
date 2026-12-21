@@ -23,10 +23,10 @@ function reasons(row: Row, limits: { tokens: number; duration: number; cost: num
   if (row.tokens && row.tokens >= limits.tokens) notes.push("High tokens");
   if (row.turns && row.credits && row.credits / row.turns >= limits.cost)
     notes.push("High credits per execution");
-  if (row.failures >= 2) notes.push(row.failures + " failed calls");
+  if (row.failures >= 2) notes.push(count(row.failures) + " failed calls");
   const repeats = row.tools.filter((t) => t.repeated).length;
-  if (repeats >= 2) notes.push(repeats + " repeated commands");
-  if (row.compactions >= 2) notes.push(row.compactions + " compactions");
+  if (repeats >= 2) notes.push(count(repeats) + " repeated commands");
+  if (row.compactions >= 2) notes.push(count(row.compactions) + " compactions");
   if ((row.peak ?? 0) >= 90) notes.push(count(row.peak) + "% peak context");
   if (
     row.duration &&
@@ -99,7 +99,7 @@ export function Efficiency() {
       </div>
       <Show when={compacted().length}>
         <details>
-          <summary>Tokens before and after the first compaction · {compacted().length} sessions</summary>
+          <summary>Tokens before and after the first compaction · {count(compacted().length)} sessions</summary>
           <For each={compacted()}>
             {(entry) => (
               <button class="between link" onClick={() => x.open(entry.row.workspaceId, entry.row.id)}>
@@ -110,7 +110,7 @@ export function Efficiency() {
         </details>
       </Show>
       <details open={!!extremes().length}>
-        <summary>Sessions to review · {extremes().length}</summary>
+        <summary>Sessions to review · {count(extremes().length)}</summary>
         <small>
           High consumption and long spans start at the 95th percentile of at least five observations. Credit
           rates compare sessions using the same model.

@@ -51,7 +51,7 @@ use crate::backend::sessions::text_field;
 use crate::backend::sessions::types::Source;
 
 /// The FTS table stores session IDs as unindexed metadata. Resolve them through the primary key.
-const REMOVE_TEXT: &str = "DELETE FROM messages_fts WHERE rowid IN (SELECT fts_id FROM message_rows WHERE session_id=?1)";
+pub(super) const REMOVE_TEXT: &str = "DELETE FROM messages_fts WHERE rowid IN (SELECT fts_id FROM message_rows WHERE session_id=?1)";
 
 /// Limit the indexed prefix to this many UTF-8 bytes.
 const MAX_MSG_BYTES: usize = 100_000;
@@ -90,7 +90,7 @@ struct Descriptor {
   reason = "Session discovery selects a primary file for each supported storage format."
 )]
 fn enumerate(paths: &Paths, snapshot: &catalog::Catalog) -> impl Iterator<Item = Descriptor> {
-  let cli = snapshot.cli.iter().filter_map(|metadata| cli_descriptor(paths, metadata));
+  let cli = snapshot.distinct().filter_map(|metadata| cli_descriptor(paths, metadata));
   cli.chain(ide_descriptors(paths, snapshot))
 }
 
@@ -237,13 +237,15 @@ impl State {
   )]
   fn save(&self, conn: &Connection, session: &Descriptor) -> Result<(), String> {
     conn
-      .execute(
+      .prepare_cached(
         "INSERT INTO index_state (session_id, file_path, byte_offset, file_size, mtime_ms, msg_count, fingerprint)
          VALUES (?1,?2,?3,?4,?5,?6,?7)
          ON CONFLICT(session_id) DO UPDATE SET
             file_path=excluded.file_path, byte_offset=excluded.byte_offset, file_size=excluded.file_size,
             mtime_ms=excluded.mtime_ms, msg_count=excluded.msg_count, fingerprint=excluded.fingerprint",
-        params![
+      )
+      .and_then(|mut statement| {
+        statement.execute(params![
           session.session_id,
           session.primary_file.to_string_lossy(),
           self.byte_offset,
@@ -251,8 +253,8 @@ impl State {
           self.mtime_ms,
           self.msg_count,
           self.fingerprint
-        ],
-      )
+        ])
+      })
       .map(drop)
       .map_err(|error| format!("upsert state: {error}"))
   }
@@ -265,7 +267,7 @@ impl State {
 )]
 fn upsert_session(conn: &Connection, session: &Descriptor, model: &str, message_count: i64, cost: f64) -> Result<(), String> {
   conn
-    .execute(
+    .prepare_cached(
       "INSERT INTO sessions
       (session_id, source, workspace_id, workspace_path, title, model, date, updated_at, message_count, total_cost, on_disk, indexed_at)
       VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,1,?11)
@@ -274,7 +276,9 @@ fn upsert_session(conn: &Connection, session: &Descriptor, model: &str, message_
         model=CASE WHEN excluded.model != '' THEN excluded.model ELSE sessions.model END,
         date=excluded.date, updated_at=excluded.updated_at, message_count=excluded.message_count,
         total_cost=excluded.total_cost, on_disk=1, indexed_at=excluded.indexed_at",
-      params![
+    )
+    .and_then(|mut statement| {
+      statement.execute(params![
         session.session_id,
         session.source.as_str(),
         session.workspace_id,
@@ -286,8 +290,8 @@ fn upsert_session(conn: &Connection, session: &Descriptor, model: &str, message_
         message_count,
         cost,
         Utc::now().timestamp_millis()
-      ],
-    )
+      ])
+    })
     .map(drop)
     .map_err(|error| format!("upsert session: {error}"))
 }
@@ -309,11 +313,7 @@ struct Update {
 }
 
 impl Update {
-  /// The caller holds a savepoint covering text, header, and cursor.
-  #[allow(
-    clippy::single_call_fn,
-    reason = "All writes for a session belong to one SQLite savepoint."
-  )]
+  /// The caller holds a transaction covering text, header, and cursor.
   fn write(&self, conn: &Connection, session: &Descriptor) -> Result<(), String> {
     if self.replace {
       write_result(
@@ -333,7 +333,7 @@ impl Update {
     self.state.save(conn, session)
   }
 
-  /// Pair each indexed message with its event time in the same savepoint.
+  /// Pair each indexed message with its event time in the same transaction.
   #[allow(
     clippy::single_call_fn,
     reason = "Prepare both insert statements once per batch of messages."
@@ -370,8 +370,20 @@ impl Update {
   clippy::single_call_fn,
   reason = "Complete-line parsing determines both the searchable rows and the resume offset."
 )]
-fn extract_jsonl(mut input: impl BufRead, source: Source, usage: &mut Usage) -> io::Result<(Vec<MsgRow>, u64)> {
-  parse_lines(&mut input, source, usage, drop)
+fn extract_jsonl(input: impl BufRead, source: Source, usage: &mut Usage) -> io::Result<(Vec<MsgRow>, u64)> {
+  let range = parse_lines(input, source, usage, |_| {})?;
+  let rows = range
+    .rows
+    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "No readable records in the complete lines"))?;
+  Ok((rows, range.consumed))
+}
+
+/// Index eligibility belongs to the current byte range, independently of older events.
+struct ParsedRange {
+  /// Bytes up to the last complete record, including malformed lines.
+  consumed: u64,
+  /// Only an entirely malformed range is ineligible. A partial line can wait for an append.
+  rows:     Option<Vec<MsgRow>>,
 }
 
 /// Feed complete records to the search and measurement projections in a single pass.
@@ -380,10 +392,11 @@ fn parse_lines(
   source: Source,
   usage: &mut Usage,
   mut observe: impl FnMut(Option<Value>),
-) -> io::Result<(Vec<MsgRow>, u64)> {
+) -> io::Result<ParsedRange> {
   let mut line = Vec::new();
   let mut consumed = 0_u64;
   let mut messages = Vec::new();
+  let mut valid = false;
   loop {
     line.clear();
     let length = input.read_until(b'\n', &mut line)?;
@@ -397,6 +410,7 @@ fn parse_lines(
       observe(None);
       continue;
     };
+    valid = true;
     if source == Source::Unified
       && let Some(payload) = record.get("payload")
     {
@@ -408,7 +422,10 @@ fn parse_lines(
     }
     observe(Some(record));
   }
-  Ok((messages, consumed))
+  Ok(ParsedRange {
+    consumed,
+    rows: (valid || consumed == 0).then_some(messages),
+  })
 }
 
 /// Resume only when file identity and the indexed prefix agree.
@@ -596,17 +613,25 @@ struct Ready<'a> {
 fn pipeline(conn: &Connection, paths: &Paths, batch: &[Descriptor], run: &mut Run<'_>) -> Result<(), String> {
   let pending = batch
     .iter()
-    .map(|session| State::load(conn, &session.session_id).map(|state| (session, state)))
+    .map(|session| {
+      let state = if run.rebuilding {
+        Ok(None)
+      } else {
+        State::load(conn, &session.session_id)
+      };
+      state.map(|prior| (session, prior))
+    })
     .collect::<Result<Vec<_>, _>>()?;
   run.publish("Reading files", true);
   thread::scope(|scope| {
-    let (send, receive) = sync_channel(4);
+    let (send, receive) = sync_channel(parallel::readers().min(batch.len()).min(BATCH_SIZE));
     let jobs = &pending;
     let _producer = scope.spawn(move || {
       parallel::background(jobs, progress::wait, |&(session, ref previous)| {
         let start = Instant::now();
+        let file = session.primary_file.file_name().unwrap_or_default().to_string_lossy();
         let result = fs::metadata(&session.primary_file)
-          .map_err(|error| error.to_string())
+          .map_err(|error| format!("Cannot read {file}. {error}"))
           .and_then(|md| extract(paths, session, &md, previous.as_ref()));
         let _sent = send.send(Ready {
           session,
@@ -688,7 +713,23 @@ fn commit_batch(
   readers: &mut HashSet<thread::ThreadId>,
 ) -> Result<(), String> {
   let started = Instant::now();
-  let mut tx = None;
+  // FTS5 flushes pending terms at savepoint boundaries. Keep a whole healthy batch together.
+  // If any statement fails, roll back before retrying this batch with per-session isolation.
+  let writes = completed
+    .iter()
+    .filter_map(|ready| ready.result.as_ref().ok()?.as_ref().map(|update| (ready.session, update)));
+  let mut isolated = None;
+  let wrote = writes.clone().next().is_some();
+  if wrote {
+    let tx = conn.unchecked_transaction().map_err(|error| error.to_string())?;
+    if let Err(reason) = writes.clone().try_for_each(|(session, update)| update.write(&tx, session)) {
+      tx.rollback()
+        .map_err(|error| format!("{reason}, batch rollback failed. {error}"))?;
+      isolated = Some(conn.unchecked_transaction().map_err(|error| error.to_string())?);
+    } else {
+      tx.commit().map_err(|error| format!("Cannot commit index updates. {error}"))?;
+    }
+  }
   for ready in completed {
     let id = &ready.session.session_id;
     let _new = readers.insert(ready.reader);
@@ -697,10 +738,7 @@ fn commit_batch(
     run.state.done = run.state.done.saturating_add(1);
     match ready.result {
       Ok(Some(update)) => {
-        if tx.is_none() {
-          tx = Some(conn.unchecked_transaction().map_err(|error| error.to_string())?);
-        }
-        if let Some(writer) = tx.as_mut()
+        if let Some(writer) = isolated.as_mut()
           && let Err(error) = write_update(writer, ready.session, &update)
         {
           run.fail(id, &error);
@@ -723,13 +761,20 @@ fn commit_batch(
         }
       }
       Ok(None) => run.state.unchanged = run.state.unchanged.saturating_add(1),
-      Err(error) => run.fail(id, &error),
+      Err(error) => {
+        run.fail(id, &error);
+        run
+          .failures
+          .extend([(id.clone(), (ready.session.source, ready.session.primary_file.clone(), error))]);
+      }
     }
   }
-  if let Some(writer) = tx {
+  if let Some(writer) = isolated {
     writer
       .commit()
       .map_err(|reason| format!("Cannot commit index updates. {reason}"))?;
+  }
+  if wrote {
     run.state.write_ms = run.state.write_ms.saturating_add(millis(started.elapsed()));
     run.publish("Writing messages", false);
   } else {
@@ -781,26 +826,34 @@ pub(in crate::backend) fn targeted(paths: &Paths, id: &str) -> Result<IndexStats
 )]
 pub(super) fn refresh_with(paths: &Paths, work: &Work, run: &mut Run<'_>) -> Result<IndexStats, String> {
   let conn = db::open()?;
+  conn
+    .execute_batch("PRAGMA cache_size=-65536; PRAGMA wal_autocheckpoint=8192;")
+    .map_err(|error| error.to_string())?;
+  run.rebuilding = work.rebuild;
   if work.rebuild {
     run.publish("Rebuilding", true);
     let clear = conn.unchecked_transaction().map_err(|error| error.to_string())?;
     clear
       .execute_batch(
-        "DELETE FROM messages_fts; DELETE FROM message_rows; DELETE FROM message_times; DELETE FROM index_state; DELETE FROM sessions;",
+        "DROP TABLE messages_fts; DELETE FROM message_rows; DELETE FROM message_times; DELETE FROM index_state; DELETE FROM sessions;",
       )
+      .and_then(|()| clear.execute_batch(db::TEXT_SCHEMA))
       .map_err(|error| error.to_string())?;
     clear.commit().map_err(|error| error.to_string())?;
   }
+  run.publish("Checking message lookup", true);
   db::backfill_rows(&conn, |offset| {
     progress::wait();
     run.state.migrated = offset;
     run.publish("Upgrading message lookup", false);
   })?;
+  let discovery = Instant::now();
+  run.publish("Discovering sessions", true);
   let snapshot = catalog::get(paths);
   let (batch, seen) = schedule(paths, &snapshot, work);
   run.state.total = batch.len();
   run.publish("Preparing readers", true);
-  run.state.discovery_ms = run.state.elapsed_ms;
+  run.state.discovery_ms = millis(discovery.elapsed());
   pipeline(&conn, paths, &batch, run)?;
   if work.scan {
     mark_archived(&conn, &seen)?;
@@ -1202,6 +1255,44 @@ mod tests {
     writeln!(file, "{}", json!({"payload":charge(0.5)}))?;
     index_batch(&conn, &paths, &sessions, false)?;
     equal((cost("legacy")?, cost("unified")?), (0.75, 1.75))
+  }
+
+  #[test]
+  fn malformed_append_preserves_the_index_cursor_with_and_without_live_measurements() -> TestResult {
+    for measured in [false, true] {
+      let roots = session_paths();
+      let directory = roots.cli_v3_sessions_dir.join("ws/sess_active");
+      write_unified(&directory, &json!({"id":"sess_active"}), &[
+        json!({"type":"user","content":"original"}),
+      ])?;
+      let conn = db::open_in_memory()?;
+      let session = enumerate(&roots, &catalog::get(&roots)).next().ok_or("missing header")?;
+      let path = &session.primary_file;
+      let observe = || replay::measure(path, session.source, |events, invalid| (events.len(), invalid));
+      if measured {
+        equal(observe()?, (1, 0))?;
+      }
+      index_one(&conn, &roots, &session, false)?;
+      let before = State::load(&conn, &session.session_id)?.ok_or("missing initial cursor")?;
+      let mut file = fs::OpenOptions::new().append(true).open(path)?;
+      file.write_all(b"invalid\n")?;
+      if measured {
+        equal(observe()?, (1, 1))?;
+      }
+      let mut run = Run::new(None);
+      pipeline(&conn, &roots, slice::from_ref(&session), &mut run)?;
+      equal(
+        run.failures.get(&session.session_id).map(|failure| (failure.0, &failure.1)),
+        Some((Source::Unified, path)),
+      )?;
+      equal(State::load(&conn, &session.session_id)?, Some(before))?;
+      equal(hit(&conn, "original")?.match_count, 1)?;
+      writeln!(file, "{}", json!({"payload":{"type":"assistant","content":"recovered"}}))?;
+      index_one(&conn, &roots, &session, false)?;
+      equal(hit(&conn, "recovered")?.match_count, 1)?;
+      equal(query::index_stats(&conn)?.message_count, 2)?;
+    }
+    Ok(())
   }
 
   #[test]

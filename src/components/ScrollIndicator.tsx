@@ -9,18 +9,14 @@ export function ScrollIndicator() {
     top = 0;
   onSettled(() => {
     const area = thumb.parentElement!;
+    area.classList.add("trackedScroll");
     let frame = 0;
     function update() {
       frame = 0;
       const r = area.getBoundingClientRect();
       const h = area.clientHeight;
       const remaining = area.scrollHeight - h;
-      const native =
-        area.offsetWidth -
-        area.clientWidth -
-        parseFloat(getComputedStyle(area).borderRightWidth) -
-        parseFloat(getComputedStyle(area).borderLeftWidth);
-      thumb.hidden = remaining < 2 || native > 2 || h < 36;
+      thumb.hidden = remaining < 2 || h < 36;
       if (thumb.hidden) return;
       const length = Math.max(26, (h * h) / area.scrollHeight);
       scale = remaining / (h - length);
@@ -46,6 +42,7 @@ export function ScrollIndicator() {
     area.addEventListener("scroll", schedule);
     window.addEventListener("resize", schedule);
     return () => {
+      area.classList.remove("trackedScroll");
       cancelAnimationFrame(frame);
       resize.disconnect();
       mutation.disconnect();

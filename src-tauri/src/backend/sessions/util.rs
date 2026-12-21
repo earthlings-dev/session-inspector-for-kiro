@@ -10,7 +10,7 @@ use sha2::Digest as _;
 use sha2::Sha256;
 
 /// Accept one normal path component so an id from IPC cannot escape the session directory.
-pub(super) fn is_safe_path_component(id: &str) -> bool {
+pub(in crate::backend) fn is_safe_path_component(id: &str) -> bool {
   if id.is_empty() || id.contains('\0') {
     return false;
   }
@@ -37,7 +37,7 @@ pub(super) fn try_decode(encoded: &str) -> Option<String> {
 }
 
 /// Use the first `len` hex digits of a SHA-256 hash for an IDE directory or execution file.
-pub(super) fn sha256_hex_prefix(input: &str, len: usize) -> String {
+pub(in crate::backend) fn sha256_hex_prefix(input: &str, len: usize) -> String {
   Sha256::digest(input)
     .iter()
     .flat_map(|&byte| [byte >> 4, byte & 0x0f])

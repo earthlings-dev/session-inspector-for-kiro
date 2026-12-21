@@ -1,5 +1,20 @@
 import { test, expect } from "bun:test";
-import { actions, matchEntry, showAction, visibleEntry, showText, type Entry } from "../src/lib/reader";
+import { actions, matchEntry, previewText, showAction, visibleEntry, showText, type Entry } from "../src/lib/reader";
+
+test("message previews leave full text searchable and avoid splitting emoji", () => {
+  const text = "a".repeat(2399) + "🤗 hidden";
+  expect(previewText(text)).toBe("a".repeat(2399) + "…");
+  expect(previewText("short")).toBe("short");
+  expect(previewText("line\n".repeat(25)).split("\n")).toHaveLength(24);
+  expect(matchEntry({role:"user",content:text}, "hidden", ["Prompts"], false)).toBe(true);
+});
+test("tool exclusions apply to deferred outlines and child transcript search", () => {
+  const item = {role:"assistant",content:"",actions:[{actionType:"read",actionState:"Error",output:"denied",result:"http_forbidden"}]};
+  const allow = (code:string) => code !== "http_forbidden";
+  expect(visibleEntry(item, ["Tool results"], true, allow)).toBe(false);
+  expect(matchEntry(item, "denied", ["Tool results"], true, allow)).toBe(false);
+  expect(matchEntry(item, "denied", ["Tool results"], true)).toBe(true);
+});
 
 const entry: Entry = {
   role: "assistant",

@@ -18,6 +18,7 @@ import { invoke } from "@tauri-apps/api/core";
 import type { View } from "../App";
 import { isDesktop } from "../lib/api";
 import { useInspector } from "../lib/inspector";
+import { count } from "../lib/format";
 import * as ui from "../styles/base.css.ts";
 
 export const labels: Record<View, string> = {
@@ -67,7 +68,7 @@ function PageFind(props: { close: () => void }) {
     target.startContainer.parentElement?.scrollIntoView({ block: "center" });
     window.getSelection()?.removeAllRanges();
     window.getSelection()?.addRange(target);
-    setStats(cursor + 1 + " of " + matches.length);
+    setStats(count(cursor + 1) + " of " + count(matches.length));
   }
   onSettled(() => {
     field.focus();
@@ -143,7 +144,7 @@ export function Tabs() {
     if (!p?.startedAt && !x.stats()?.lastIndexedAt) return "Waiting";
     if (!p?.active) return "Indexed";
     return p.total
-      ? "Indexing " + p.done.toLocaleString() + " / " + p.total.toLocaleString()
+      ? "Indexing " + count(p.done) + " / " + count(p.total)
       : p.phase || "Indexing";
   };
   function settings(about = false) {
@@ -164,7 +165,7 @@ export function Tabs() {
         return;
       }
       if (x.panel()) return;
-      const dest = views[Number(key) - 1];
+      const dest = views.filter((v) => v !== "tokens" || x.hasTokens())[Number(key) - 1];
       if (e.altKey && (key === "arrowleft" || key === "arrowright")) x.travel(key === "arrowright");
       else if (mod && key === "k") x.setPanel("palette");
       else if (mod && key === "b") x.save({ collapsed: !x.prefs().collapsed });
@@ -237,7 +238,7 @@ export function Tabs() {
           <Layers size={22} /> <strong>Sessions Inspector</strong>
         </div>
         <nav aria-label="Views" class="tabs">
-          <For each={views}>
+          <For each={views.filter((v) => v !== "tokens" || x.hasTokens())}>
             {(v) => (
               <button
                 aria-current={x.view() === v ? "page" : undefined}

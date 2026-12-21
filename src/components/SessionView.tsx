@@ -46,6 +46,7 @@ import {
   showAction,
   showText,
   matchEntry,
+  previewText,
   eventName,
   presets,
   kinds,
@@ -57,7 +58,8 @@ import { useLatestRequest } from "../lib/useLatestRequest";
 import { flattenNodes, leafNodes, statusLabel } from "../lib/workflow";
 import { Markdown, CopyText, copyText } from "./Markdown";
 import { useInspector } from "../lib/inspector";
-import { count, summarize, type Sample } from "../lib/scope";
+import { count, filterSamples, summarize, type Sample } from "../lib/scope";
+import { tableOrder, type Columns } from "./Table";
 import { labels } from "./Tabs";
 import * as s from "../styles/transcript.css.ts";
 import * as ui from "../styles/base.css.ts";
@@ -98,7 +100,7 @@ function WorkflowBar(props: {
       )}
       {position >= 0 && (
         <span>
-          Step {position + 1} of {leaves.length}
+          Step {count(position + 1)} of {count(leaves.length)}
         </span>
       )}
       {owner && (
@@ -253,7 +255,10 @@ interface Hit {
   trail: string[];
   childIndex?: number;
 }
-const Reader = createContext<{
+// Side-by-side threads share message expansion preferences but have their own viewport.
+const Reader = createContext<null | {
+  updates: () => Map<string, NonNullable<Action["terminal"]>[]>;
+  terminal: (origin: NonNullable<Action["terminal"]>) => void;
   raw: () => boolean;
   all: () => boolean;
   target: () => number;
@@ -262,7 +267,7 @@ const Reader = createContext<{
   hit: () => Hit | undefined;
   query: () => string;
   reveal: () => boolean;
-}>();
+}>(null);
 function ChildThread(props: { id: string; trail: string[] }) {
   const x = useInspector(),
     request = useLatestRequest();
@@ -292,7 +297,7 @@ function ChildThread(props: { id: string; trail: string[] }) {
           <>
             <small class="muted">
               {formatCount(child().history.length, "message")} ·{" "}
-              {count(summarize(child().facts?.samples ?? []).tokens)} tokens ·{" "}
+              {x.hasTokens() && count(summarize(child().facts?.samples ?? []).tokens) + " tokens · "}
               {count(summarize(child().facts?.samples ?? []).credits)} credits
             </small>
             <MessageList session={child()} trail={[...props.trail, props.id]} />
@@ -303,7 +308,7 @@ function ChildThread(props: { id: string; trail: string[] }) {
   );
 }
 
-function ActionBlock(props: { action: Action; trail: string[]; id: string; position: number }) {
+function ActionBlock(props: { action: Action; trail: string[]; id: string; position: number; index: number }) {
   const action = props.action,
     context = useContext(Selection),
     reader = useContext(Reader),
@@ -311,6 +316,8 @@ function ActionBlock(props: { action: Action; trail: string[]; id: string; posit
   const thinking = action.actionType === "reasoning";
   const text = firstText(asRecord(action.output)?.["message"]);
   const child = action.subSessionId;
+  const continuation = (action.rawToolName ?? action.actionType) === "write_stdin";
+  const updates = () => reader?.updates().get(props.position + ":" + props.index);
   const picked = () =>
     props.trail.length > 0
       ? reader?.hit()?.trail.at(-1) === props.trail.at(-1) && reader?.hit()?.childIndex === props.position
@@ -351,7 +358,7 @@ function ActionBlock(props: { action: Action; trail: string[]; id: string; posit
         );
     },
   );
-  if (action.actionType === "say" && text) return <div class={s.text}>{text}</div>;
+  if (action.actionType === "say" && text) return <MessageText text={text} id={props.id} picked={picked()} />;
   if (action.actionType === "subagent" && child) {
     if (props.trail.includes(child)) return <small class="warning">Thread already shown above</small>;
     return (
@@ -390,7 +397,27 @@ function ActionBlock(props: { action: Action; trail: string[]; id: string; posit
   }
   const Icon = icons[action.actionType] ?? Zap;
   return (
-    <div>
+    <div class={action.terminal && continuation ? "streamPart" : ""}
+      data-call={props.index}>
+      <Show when={action.terminal}>
+        {(origin) => (
+          <div class="line muted">
+            <Terminal size={12} /> Terminal {origin().id}
+            {continuation && !props.trail.length ? (
+              <button class="link" onClick={() => reader?.terminal(origin())}>
+                ↳ Go to exec_command · message {count(origin().message + 1)}
+              </button>
+            ) : continuation ? " · continued output" : " · command"}
+            <Show when={!props.trail.length && updates()?.[0]}>
+              {(next) => (
+                <button class="link" onClick={() => reader?.terminal(next())}>
+                  {continuation ? "Next update" : formatCount(updates()!.length, "update")} →
+                </button>
+              )}
+            </Show>
+          </div>
+        )}
+      </Show>
       <button class={s.action} aria-expanded={expanded() ? "true" : "false"} onClick={toggle}>
         {expanded() ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
         <Icon size={12} />
@@ -446,6 +473,28 @@ function ActionBlock(props: { action: Action; trail: string[]; id: string; posit
   );
 }
 
+function MessageText(props: { text: string; id: string; picked: boolean }) {
+  const reader = useContext(Reader);
+  const x = useInspector();
+  const preview = createMemo(() => previewText(props.text));
+  const open = () => x.reader().messageOverrides.get(props.id) ??
+    (x.reader().expandMessages || !!(props.picked && reader?.query()));
+  return (
+    <div>
+      <Markdown text={open() ? props.text : preview()} raw={reader?.raw() ?? false} />
+      <Show when={preview() !== props.text}>
+        <button class="link messageToggle" aria-expanded={open() ? "true" : "false"}
+          onClick={() => {
+            const next = new Map(x.reader().messageOverrides).set(props.id, !open());
+            x.setReader((old) => ({ ...old, messageOverrides: next }));
+          }}>
+          {open() ? "Collapse message" : "Expand message · " + count(props.text.length) + " characters"}
+        </button>
+      </Show>
+    </div>
+  );
+}
+
 function Message(props: {
   entry: Entry;
   trail: string[];
@@ -456,6 +505,7 @@ function Message(props: {
   previous: Entry | undefined;
 }) {
   const reader = useContext(Reader);
+  const x = useInspector();
   const entry = props.entry;
   const user = entry.role === "user";
   const picked = () =>
@@ -472,7 +522,8 @@ function Message(props: {
         ...(entry.actions ?? []).map((a) => ({ ...a, type: "action" as const })),
       ];
   const delta = () => (entry.at && props.previous?.at ? entry.at - props.previous.at : 0);
-  const render = (text: string) => <Markdown text={text} raw={reader?.raw() ?? false} />;
+  let actionIndex = 0;
+  const indices = blockList.map((block) => block.type === "action" ? actionIndex++ : -1);
   return (
     <article
       class={s.message({ author: user ? "user" : props.source })}
@@ -489,7 +540,7 @@ function Message(props: {
         )}
         {delta() > 0 && <span>+{formatDuration(delta())}</span>}
         <span class={s.cost}>
-          {props.sample?.tokens && (
+          {x.hasTokens() && props.sample?.tokens && (
             <span>
               {count(props.sample.tokens.input)} in · {count(props.sample.tokens.output)} out ·{" "}
               {count(props.sample.tokens.cached)} cached ·{" "}
@@ -507,16 +558,19 @@ function Message(props: {
       </Show>
       {blockList.map((block, i) =>
         block.type === "text" ? (
-          <Show when={showBody()}>{render(block.text)}</Show>
+          <Show when={showBody()}>
+            <MessageText text={block.text} id={JSON.stringify([props.trail, props.index, i])} picked={picked()} />
+          </Show>
         ) : (
           <Show
             when={
-              showAction(block, types(), errors()) ||
+              showAction(block, types(), errors(), x.acceptResult()) ||
               (!!block.subSessionId && reader?.hit()?.trail.includes(block.subSessionId))
             }
           >
             <ActionBlock
               action={block}
+              index={indices[i]!}
               position={props.index}
               trail={props.trail}
               id={JSON.stringify([props.trail, props.index, i])}
@@ -673,15 +727,15 @@ function rows(session: SessionDetail) {
 }
 function MessageList(props: { session: SessionDetail; entries?: Indexed[]; trail?: string[] }) {
   const reader = useContext(Reader);
+  const x = useInspector();
   const pages = createMemo(() => {
     const list =
       props.entries ??
       rows(props.session).filter(
         (item) =>
-          !reader ||
-          visibleEntry(item.entry, reader.types(), reader.errors()) ||
-          reader.hit()?.trail.includes(props.session.sessionId) ||
-          (reader.types().includes("System events") && item.events.length),
+          visibleEntry(item.entry, reader?.types() ?? kinds, reader?.errors() ?? false, x.acceptResult()) ||
+          reader?.hit()?.trail.includes(props.session.sessionId) ||
+          (reader?.types().includes("System events") && item.events.length),
       );
     return Array.from({ length: Math.ceil(list.length / PAGE_SIZE) }, (_, i) =>
       list.slice(i * PAGE_SIZE, (i + 1) * PAGE_SIZE),
@@ -754,6 +808,7 @@ function SubAgentPane(props: {
         {failure && <div class={ui.error}>{failure}</div>}
       </header>
       <div class={s.scroll} data-transcript="">
+        <ScrollIndicator />
         <Show when={error()}>
           <p role="alert" class={ui.error}>
             {error()}
@@ -924,6 +979,7 @@ function Conversation(props: Props) {
   const setFind = (find: string) => x.setReader((old) => ({ ...old, find }));
   const toggleTimeline = (timeline: boolean) => x.setReader((old) => ({ ...old, timeline }));
   const [all, setAll] = createSignal(false);
+  const [showMarkers, setShowMarkers] = createSignal(false);
   const [errors, setErrors] = createSignal(false);
   const [hidden, setHidden] = createSignal(!!x.selected()?.term);
   const types = createMemo(() => x.prefs().messageTypes);
@@ -942,15 +998,33 @@ function Conversation(props: Props) {
   let following = false;
   const facts = () => session().facts;
   const scoped = createMemo(() => x.scope().rows.find((r) => r.key === x.selectionKey()));
-  const stats = createMemo(() => summarize(facts()?.samples ?? []));
+  const stats = createMemo(() => summarize(filterSamples(facts()?.samples ?? [], x.acceptResult())));
+  const tokens = () => (stats().tokens ?? 0) > 0 || (stats().input ?? 0) > 0 || (stats().output ?? 0) > 0;
   const entries = createMemo(() => rows(session()));
-  const fails = (entry: Entry) =>
-    entry.actions?.some((a) => a.actionState === "Error") ||
-    entry.blocks?.some((b) => b.type === "action" && b.actionState === "Error");
+  const updates = createMemo(() => {
+    const links = new Map<string, NonNullable<Action["terminal"]>[]>();
+    const accept = x.acceptResult();
+    for (const { entry, index } of entries()) {
+      for (const [action, call] of actions(entry).entries()) {
+        const root = call.terminal;
+        if (!root || (root.message === index && root.action === action) ||
+            (accept && call.result && !accept(call.result))) continue;
+        const key = root.message + ":" + root.action;
+        const list = links.get(key) ?? [];
+        const last = list.at(-1);
+        const location = { id: root.id, message: index, action };
+        if (last) links.set(last.message + ":" + last.action, [location]);
+        list.push(location);
+        links.set(key, list);
+      }
+    }
+    return links;
+  });
+  const fails = (entry: Entry) => actions(entry).some((a) => showAction(a, kinds, true, x.acceptResult()));
   const visible = createMemo(() =>
     entries().filter(
       ({ entry, index, events }) =>
-        visibleEntry(entry, types(), errors()) ||
+        visibleEntry(entry, types(), errors(), x.acceptResult()) ||
         (types().includes("System events") && events.length && !errors()) ||
         hit()?.index === index ||
         (index === target() && x.selected()?.position != null && !!find()),
@@ -961,24 +1035,36 @@ function Conversation(props: Props) {
   const toolCounts = createMemo(
     () =>
       new Map(
-        (facts()?.samples ?? [])
+        stats().samples
           .filter((s) => s.message != null && s.tools?.length)
           .map((s) => [s.message, s.tools!.filter((t) => t.state === "error").length]),
       ),
   );
   let jumpId = 0;
-  function go(index: number, match?: Hit) {
+  function go(index: number, match?: Hit, action?: number) {
     x.setReader((old) => ({ ...old, target: index }));
     const id = ++jumpId;
     let retry = 0;
     const focus = () => {
       if (id !== jumpId || !scroll.isConnected) return;
       const parent = scroll.querySelector('[data-position="' + index + '"]');
-      const el = match?.trail.length ? parent?.querySelector('[data-current="true"][data-child]') : parent;
+      const el = action != null ? parent?.querySelector(':scope > [data-call="' + action + '"]') :
+        match?.trail.length ? parent?.querySelector('[data-current="true"][data-child]') : parent;
       if (el) el.scrollIntoView({ block: "center" });
       else if (retry++ < 100) requestAnimationFrame(focus);
     };
     requestAnimationFrame(focus);
+  }
+  function terminal(origin: NonNullable<Action["terminal"]>) {
+    const entry = session().history[origin.message];
+    const root = entry && actions(entry)[origin.action];
+    if (root?.result && x.acceptResult()?.(root.result) === false) {
+      setProblem("The command is excluded by your tool result rules.");
+      return;
+    }
+    setErrors(false);
+    if (!types().includes("Tool calls")) x.save({ messageTypes: [...types(), "Tool calls"] });
+    go(origin.message, undefined, origin.action);
   }
   function jump(list: Indexed[], reverse = false) {
     const next = reverse
@@ -1008,21 +1094,21 @@ function Conversation(props: Props) {
   ) {
     const hits: Hit[] = [];
     const positions = detail.handle
-      ? await invoke<number[]>("find_messages", { handle: detail.handle, query, types: show, errors: failed })
-      : detail.history.flatMap((e, i) => (matchEntry(e, query, show, failed) ? [i] : []));
+      ? await invoke<number[]>("find_messages", { handle: detail.handle, query, types: show, errors: failed, hiddenResults: x.hiddenResults() })
+      : detail.history.flatMap((e, i) => (matchEntry(e, query, show, failed, x.acceptResult()) ? [i] : []));
     const found = new Set(positions);
     const seen = new Set<string>();
     async function visit(entry: Entry, index: number, trail: string[]) {
       for (const a of actions(entry)) {
         const id = a.subSessionId;
         if (epoch !== searchEpoch) return;
-        if (!id || seen.has(id) || (!deep && !expanded.has(JSON.stringify([...trail, id])))) continue;
+        if (!id || seen.has(id) || (a.result && x.acceptResult()?.(a.result) === false) || (!deep && !expanded.has(JSON.stringify([...trail, id])))) continue;
         seen.add(id);
         const child = await childTrace(x, detail.sessionId, id).catch(() => null);
         if (!child) continue;
         const path = [...trail, id];
         for (const [childIndex, item] of child.history.entries()) {
-          if (matchEntry(item, query, show, failed)) hits.push({ index, trail: path, childIndex });
+          if (matchEntry(item, query, show, failed, x.acceptResult())) hits.push({ index, trail: path, childIndex });
           await visit(item, index, path);
         }
       }
@@ -1041,6 +1127,7 @@ function Conversation(props: Props) {
       deep: hidden(),
       types: types(),
       failed: errors(),
+      results: x.hiddenResults(),
       children: x.childChanges(),
       expanded: expanded(),
     }),
@@ -1057,7 +1144,7 @@ function Conversation(props: Props) {
         before.query !== state.query ||
         state.deep !== before.deep ||
         state.types !== before.types ||
-        state.failed !== before.failed;
+        state.failed !== before.failed || state.results !== before.results;
       const timer = setTimeout(
         () =>
           void search.run(
@@ -1156,7 +1243,7 @@ function Conversation(props: Props) {
       >
         <ChevronLeft size={14} />
       </button>
-      {items.length} {name}
+      {count(items.length)} {name}
       {items.length === 1 ? "" : name === "match" ? "es" : "s"}
       <button class="icon" aria-label={"Next " + name} disabled={!items.length} onClick={() => jump(items)}>
         <ChevronRight size={14} />
@@ -1167,13 +1254,19 @@ function Conversation(props: Props) {
     let subtotal = 0;
     return (facts()?.samples ?? [])
       .filter((s) => s.turns || s.compactions || s.contextResets || s.permission || s.context != null)
-      .map((s) => {
+      .map((s, index) => {
         subtotal += s.tokens?.total ?? 0;
         const cumulative = subtotal;
         if (s.compactions || s.contextResets) subtotal = 0;
-        return { s, cumulative };
+        return { s, cumulative, index };
       });
   });
+  const table = tableOrder("Event", true);
+  const columns: Columns<ReturnType<typeof events>[number]> = {
+    Event: (e) => e.index, Time: (e) => e.s.at, Credits: (e) => e.s.credits, Tokens: (e) => e.s.tokens?.total,
+    "Since compaction": (e) => e.cumulative, Context: (e) => e.s.context, Permission: (e) => e.s.permission,
+    Failures: (e) => toolCounts().get(e.s.message) ?? 0,
+  };
   const markers = createMemo(() => {
     const bins = new Map<
       number,
@@ -1204,7 +1297,7 @@ function Conversation(props: Props) {
             : label === "Prompt"
               ? "#818cf8"
               : "#34d399";
-      bins.set(key, { top, label: label + " · message " + (index + 1), index, color, match });
+      bins.set(key, { top, label: label + " · message " + count(index + 1), index, color, match });
     }
     return [...bins.values()];
   });
@@ -1213,7 +1306,7 @@ function Conversation(props: Props) {
       .filter((m): m is string => !!m && m !== "Unknown")
       .filter((m, i, list) => m !== list[i - 1]);
   return (
-    <Reader value={{ raw, all, target, types, errors, hit, query: find, reveal }}>
+    <Reader value={{ raw, all, target, types, errors, hit, query: find, reveal, updates, terminal }}>
       <div class="sessionBody">
         <div class={"sessionHeader" + (x.prefs().compactHeader ? " compact" : "")}>
           <div class="between">
@@ -1250,7 +1343,7 @@ function Conversation(props: Props) {
           </Show>
           <Show when={!x.prefs().compactHeader && scoped() && x.filters().period !== "all"}>
             <small class="muted">
-              In range · {count(scoped()?.tokens)} tokens · {count(scoped()?.credits)} credits. Full session
+              In range · {x.hasTokens() ? count(scoped()?.tokens) + " tokens · " : ""}{count(scoped()?.credits)} credits. Full session
               below.
             </small>
           </Show>
@@ -1305,7 +1398,7 @@ function Conversation(props: Props) {
               </span>
               <span>
                 <small>Failed tools</small>
-                {stats().failures}
+                {count(stats().failures)}
               </span>
             </Show>
           </div>
@@ -1318,10 +1411,10 @@ function Conversation(props: Props) {
             {session().durationMs != null ? formatDuration(session().durationMs!) : "—"}{" "}
             {session().source === "ide" ? "active" : "elapsed"}
             <Coins size={13} />
-            {count(stats().credits)} credits
-            <span>
+            {count(stats().credits)} recorded credits
+            <Show when={tokens()}><span>
               {count(stats().tokens)} tokens · {count(stats().input)} in · {count(stats().output)} out
-            </span>
+            </span></Show>
             <button class="link" onClick={() => toggleTimeline(!timeline())}>
               {timeline() ? "Hide timeline" : "Timeline"}
             </button>
@@ -1329,18 +1422,11 @@ function Conversation(props: Props) {
           <Show when={timeline()}>
             <div class="tableWrap" style={{ "max-height": "185px" }}>
               <table>
-                <thead>
-                  <tr>
-                    {["Event", "Time", "Tokens", "Since compaction", "Context", "Permission", "Failures"].map(
-                      (t) => (
-                        <th>{t}</th>
-                      ),
-                    )}
-                  </tr>
-                </thead>
+                <table.Headers text={["Permission", "Event"]} names={Object.keys(columns).filter((name) =>
+                  tokens() || !["Tokens", "Since compaction"].includes(name))} />
                 <tbody>
-                  <For each={events()}>
-                    {({ s: sample, cumulative }, i) => (
+                  <For each={table.sort(events(), columns)}>
+                    {({ s: sample, cumulative, index }) => (
                       <tr>
                         <td>
                           <button
@@ -1352,15 +1438,18 @@ function Conversation(props: Props) {
                               ? "Compaction"
                               : sample.contextResets
                                 ? "Reset"
-                                : "Event " + (i() + 1)}
+                                : "Event " + count(index + 1)}
                           </button>
                         </td>
                         <td>{sample.at ? new Date(sample.at).toLocaleTimeString() : "—"}</td>
-                        <td>{count(sample.tokens?.total)}</td>
-                        <td>{stats().tokens == null ? "—" : count(cumulative)}</td>
+                        <td>{count(sample.credits)}</td>
+                        <Show when={tokens()}>
+                          <td>{count(sample.tokens?.total)}</td>
+                          <td>{stats().tokens == null ? "—" : count(cumulative)}</td>
+                        </Show>
                         <td>{sample.context != null ? count(sample.context) + "%" : "—"}</td>
                         <td>{sample.permission ?? "—"}</td>
-                        <td>{toolCounts().get(sample.message) ?? 0}</td>
+                        <td>{count(toolCounts().get(sample.message) ?? 0)}</td>
                       </tr>
                     )}
                   </For>
@@ -1424,7 +1513,7 @@ function Conversation(props: Props) {
           />
           <Show when={find()}>
             <span role="status">
-              {current() + 1} of {matches().length}
+              {count(current() + 1)} of {count(matches().length)}
             </span>
             <button class="icon" aria-label="Previous match" onClick={() => pickMatch(current() - 1)}>
               <ChevronLeft size={14} />
@@ -1451,6 +1540,15 @@ function Conversation(props: Props) {
             }}
           >
             {all() ? "Collapse tools" : "Expand tools"}
+          </button>
+          <button class="control" onClick={() => {
+            x.setReader((old) => ({ ...old, expandMessages: !old.expandMessages, messageOverrides: new Map() }));
+          }}>
+            {x.reader().expandMessages ? "Collapse messages" : "Expand messages"}
+          </button>
+          <button class="control" aria-pressed={showMarkers() ? "true" : "false"}
+            onClick={() => setShowMarkers(!showMarkers())}>
+            {showMarkers() ? "Hide markers" : "Show markers"}
           </button>
           <Show when={problem()}>
             <span class="bad">{problem()}</span>
@@ -1481,6 +1579,7 @@ function Conversation(props: Props) {
               <MessageList session={session()} entries={visible()} />
             </div>
           </div>
+          <Show when={showMarkers()}>
           <aside class="miniMap" aria-label="Transcript overview">
             <For each={markers()}>
               {(m) => (
@@ -1493,6 +1592,7 @@ function Conversation(props: Props) {
               )}
             </For>
           </aside>
+          </Show>
         </div>
         <Show when={unread()}>
           {" "}

@@ -114,7 +114,7 @@ css(".sidebar .sort select", { fontSize: 12, color: tone.muted });
 css(".sidebar .control", { padding: "3px 8px", fontSize: 12 });
 css(".sort .icon", { padding: 1 });
 css(".projectRow", { padding: "5px 4px 5px 0", borderRadius: 6, gap: 6, minHeight: 36 });
-css(".projectRow:hover,.menu", { background: tone.surface });
+css(".projectRow:hover", { background: tone.surface });
 css(".projectRow.checked", { background: tint(tone.primary, 16) });
 css(".projectRow .icon", { padding: 3 });
 css(".projectLink", { textAlign: "left", fontSize: 13 });
@@ -145,7 +145,7 @@ css(".overlay", {
 });
 css(".overlay::backdrop", { background: "#0009" });
 css(".overlay>section", { padding: 22, gap: 18 });
-css(".rule,.menu", { padding: 12, borderRadius: 8, background: tone.canvas, overflowWrap: "anywhere" });
+css(".rule", { padding: 12, borderRadius: 8, background: tone.canvas, overflowWrap: "anywhere" });
 css(".rule input[type=number]", { width: "30%" });
 css(".pairs,.grid", { display: "grid", gridTemplateColumns: "repeat(2,minmax(0,1fr))", gap: 12 });
 css(".pathList", { maxHeight: "45vh", overflow: "auto", overflowWrap: "anywhere" });
@@ -154,9 +154,9 @@ css(".pathList label:hover", { background: tone.surface });
 css(".page", { padding: "22px 26px 52px", maxWidth: 1500, margin: "0 auto", gap: 18 });
 css(".card", { ...surface, gap: 14 });
 css(".card small,.kpi small", { fontSize: 12, color: tone.muted });
-css(".kpis", { display: "grid", gridTemplateColumns: "repeat(4,minmax(0,1fr))", gap: 12 });
+css(".kpis", { display: "grid", gridAutoColumns: "minmax(0,1fr)", gridAutoFlow: "column", gap: 12 });
 css(".page", { containerType: "inline-size" });
-css(".kpis", { "@container": { "(max-width: 580px)": { gridTemplateColumns: "repeat(2,minmax(0,1fr))" } } });
+css(".kpis", { "@container": { "(max-width: 580px)": { gridAutoFlow: "row", gridTemplateColumns: "repeat(2,minmax(0,1fr))" } } });
 css(".kpi", { ...surface, ...stack, alignItems: "start", gap: 6, textAlign: "left", minWidth: 0 });
 css(".kpi strong", {
   fontSize: "clamp(19px,1.8vw,28px)",
@@ -169,6 +169,13 @@ css(".tableWrap", { overflowX: "auto", minWidth: 0 });
 css(".inspector table", { borderCollapse: "collapse", fontSize: 13, width: "100%", textAlign: "right" });
 css(".inspector th,.inspector td", { padding: "10px 9px", whiteSpace: "nowrap", borderBottom: line });
 css(".inspector th", { color: tone.muted, fontSize: 12, fontWeight: 500 });
+css(".inspector th:has(.tableOrder)", { padding: 0 });
+css(".tableOrder", { padding: "10px 8px", textAlign: "inherit", width: "100%", cursor: "pointer" });
+css(".tableOrder span", { marginLeft: 4, opacity: 0.5 });
+css(".tableOrder:hover,.tableOrder:focus-visible", { color: tone.text, background: tone.surface });
+css('.inspector th:is([aria-sort=ascending],[aria-sort=descending]) .tableOrder', { color: tone.accent });
+css('.tableOrder:hover span,th:not([aria-sort=none]) .tableOrder span', { opacity: 1 });
+css(".inspector td,.figure,.kpi strong,.pairs", { fontVariantNumeric: "tabular-nums" });
 css(".inspector tr:last-child td", { borderBottom: 0 });
 css(".inspector th:first-child,.inspector td:first-child", { textAlign: "left" });
 css(".inspector td .link", { ...ellipsis, display: "block", maxWidth: 340 });
@@ -274,7 +281,8 @@ css(".inspector .sessionBody h2", { fontSize: 20 });
 css(".inspector *", { scrollbarColor: tint(tone.muted, 45) + " transparent", scrollbarWidth: "thin" });
 css(".inspector *::-webkit-scrollbar-thumb", { background: tint(tone.muted, 45) });
 css(".inspector *::-webkit-scrollbar-thumb:hover", { background: tone.muted });
-css(".inspector main>div,.projectList,[data-transcript]", { scrollbarGutter: "stable" });
+css(".inspector .trackedScroll", { scrollbarWidth: "none" });
+css(".inspector .trackedScroll::-webkit-scrollbar", { display: "none", width: 0, height: 0 });
 css(".scrollThumb", {
   position: "fixed",
   width: 12,
@@ -286,7 +294,7 @@ css(".scrollThumb", {
   touchAction: "none",
   cursor: "grab",
 });
-css(".scrollThumb:hover,.scrollThumb:active", { backgroundColor: tone.muted, borderWidth: 2 });
+css(".scrollThumb:hover,.scrollThumb:active", { backgroundColor: tone.muted });
 css(".scopeSummary", { padding: "5px 16px 7px", borderBottom: line, fontSize: 12 });
 css(".workspacePage", { paddingBottom: 0 });
 css(".comparison", {
@@ -345,8 +353,16 @@ css(".flyout", {
 css(".settingsMenu", { ...stack, padding: 6, width: 230, gap: 2 });
 css(".settingsMenu button", { textAlign: "left", padding: "10px 12px", borderRadius: 6 });
 css(".settingsMenu button:hover", { background: tone.surface });
+css(".projectMenu", { position: "fixed", inset: "auto", margin: 0, color: tone.text, background: tone.panel,
+  border: line, borderRadius: 10, boxShadow: "0 10px 35px #0009", fontSize: 13, maxHeight: "90vh", overflow: "auto" });
+css(".projectMenu:not(:popover-open)", { display: "none" });
+css(".projectMenu strong", { padding: "6px 12px", ...ellipsis, color: tone.muted });
 css(".indexPanel progress", { accentColor: tone.positive, width: "100%", height: 10 });
 css(".indexPanel", { fontSize: 13 });
+css(".recovery", { paddingBlock: 12, borderBlock: line });
+css(".recovery small", { display: "block", color: tone.muted, overflowWrap: "anywhere" });
+css(".recovery .pathList label", { alignItems: "start" });
+css(".recovery .pathList input", { flexShrink: 0 });
 css(".titlebar", { gap: 9 });
 css(".brand", { flex: "1 0 auto" });
 css(".tabs", { overflowX: "auto", minWidth: 0, flexShrink: 1 });
@@ -397,6 +413,9 @@ css(".sessionHeader .between", { rowGap: 4 });
 css(".inspector .page>.line", { flexWrap: "wrap" });
 css(".sessionBody article header", { flexWrap: "wrap" });
 css(".sessionBody article", { minWidth: 0 });
+css(".messageToggle", { marginTop: 8 });
+css(".streamPart", { marginLeft: 14, paddingLeft: 12, borderLeft: "2px solid " + tone.violet });
+css(".streamPart .link", { fontSize: 12 });
 css(".inspector .card>.between>.line", { flexWrap: "wrap" });
 css(".inspector .page code", { overflowWrap: "anywhere" });
 

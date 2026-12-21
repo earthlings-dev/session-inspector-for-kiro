@@ -49,6 +49,15 @@ pub(super) fn open_in_memory() -> Result<Connection, String> {
   Ok(conn)
 }
 
+/// Recreate the full-text index without tokenizing every old message for deletion.
+pub(super) const TEXT_SCHEMA: &str = "CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+            session_id UNINDEXED,
+            role       UNINDEXED,
+            msg_index  UNINDEXED,
+            content,
+            tokenize = 'unicode61 remove_diacritics 2'
+        );";
+
 /// Create tables if they don't exist. Idempotent; safe to run on every open.
 #[allow(
   clippy::single_call_fn,
@@ -98,6 +107,12 @@ fn migrate(conn: &Connection) -> Result<(), String> {
           data BLOB NOT NULL,
           PRIMARY KEY(session_id,workspace_id)
         ) WITHOUT ROWID;
+        -- Restore locations survive a full rebuild. No transcript content is copied here.
+        CREATE TABLE IF NOT EXISTS pruned_sessions (
+          session_id TEXT PRIMARY KEY,
+          source TEXT NOT NULL,
+          folder TEXT NOT NULL
+        ) WITHOUT ROWID;
         CREATE TABLE IF NOT EXISTS index_capabilities (
           feature TEXT PRIMARY KEY,
           cursor INTEGER NOT NULL,
@@ -121,15 +136,9 @@ fn migrate(conn: &Connection) -> Result<(), String> {
 
         -- Full-text index at message granularity. Content-full (stores the
         -- text) so deleted sessions remain searchable.
-        CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
-            session_id UNINDEXED,
-            role       UNINDEXED,
-            msg_index  UNINDEXED,
-            content,
-            tokenize = 'unicode61 remove_diacritics 2'
-        );
         ",
     )
+    .and_then(|()| conn.execute_batch(TEXT_SCHEMA))
     .map_err(|error| format!("migrate index db: {error}"))
 }
 

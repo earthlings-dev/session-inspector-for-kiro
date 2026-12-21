@@ -1,6 +1,7 @@
 //! Search session text with SQLite FTS5 and retain snippets from deleted sessions.
 
 pub(super) mod checkpoint;
+pub(super) mod cleanup;
 pub(super) mod db;
 pub(super) mod indexer;
 pub(super) mod progress;

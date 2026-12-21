@@ -1,6 +1,8 @@
 import { expect, test } from "bun:test";
 import {
   activeTime,
+  compareCells,
+  count,
   addDays,
   dateKey,
   defaults,
@@ -114,6 +116,30 @@ function data(paths: string[]): HistoryData {
   );
 }
 const order = { by: "credits" as const, asc: false };
+test("numeric displays group thousands while sorting raw values and keeping missing values last", () => {
+  expect([count(1000), count(-1234567.895), count(null), count(0)]).toEqual(["1,000", "-1,234,567.9", "—", "0"]);
+  const values = [1234, 21, 101, null, 0];
+  expect(values.toSorted((a,b) => compareCells(a,b,true))).toEqual([0,21,101,1234,null]);
+  expect(values.toSorted((a,b) => compareCells(a,b,false))).toEqual([1234,101,21,0,null]);
+  expect(compareCells("Item 3", "Item 12", true)).toBeLessThan(0);
+});
+test("tool result rules change calls, rates, and matching sessions without changing the meter", () => {
+  const history = data(["/one"]);
+  const sample = history.measurements.get(sessionKey("w0", "s0"))!.facts.samples[1]!;
+  sample.tools = ["http_forbidden", "http_unauthorized", "timeout"].map((error) => ({
+    name: "fetch", state: "error", error, repeated: false, durationMs: 5,
+  }));
+  const resultRules: Rule[] = [
+    { ...rule, operator: "exact", value: "HTTP forbidden" },
+    { ...rule, operator: "contains", value: "unauthorized" },
+  ];
+  const filtered = scope(history, { resultRules, period: "week" });
+  expect(filtered.stats.failures).toBe(1);
+  expect(filtered.projects[0]?.stats.tools.map((t) => t.error)).toEqual(["timeout"]);
+  expect(filtered.stats.credits).toBe(1);
+  expect(scope(history, { resultRules: [...resultRules, { ...rule, action: "include", operator: "prefix", value: "http" }], failure: true }).rows).toHaveLength(0);
+  expect(scope(history).stats.failures).toBe(3);
+});
 function scope(history: HistoryData, patch: Partial<Filters> = {}, groups: Group[] = []) {
   const filters = { ...defaults(), ...patch };
   return projectView(history, filters, groups, [], interval(filters, today), order, order);

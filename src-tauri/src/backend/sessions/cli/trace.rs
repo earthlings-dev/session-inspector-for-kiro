@@ -309,13 +309,12 @@ pub(super) fn parse_v3_records(events: impl Iterator<Item = Value>) -> (Vec<Hist
               .unwrap_or("invoke_sub_agent");
             let call = Action {
               at,
-              duration_ms: None,
               kind: "subagent".to_owned(),
               raw_tool_name: Some(name.to_owned()),
               state: Some("Pending".to_owned()),
               input: Some(json!({"subAgentName":payload.get("subAgentName"),"prompt":payload.get("prompt")})),
               sub_session_id: id.map(str::to_owned),
-              output: None,
+              ..Action::default()
             };
             record_action(&mut transcript.subagents, message, index, id, call);
           }
@@ -406,6 +405,32 @@ mod tests {
         "line", {"kind":"json","data":{"count":3}}, {"kind":"image","data":"encoded"}
       ])),
     )
+  }
+
+  #[test]
+  fn running_subagent_keeps_its_own_start_and_has_no_result_until_completion() -> TestResult {
+    let events = [
+      json!({"timestamp":1000,"payload":{"type":"assistant","executionId":"parent","content":"starting"}}),
+      json!({"timestamp":1250,"payload":{"type":"sub_agent_start","parentExecutionId":"parent",
+        "subSessionId":"child","subAgentName":"review","prompt":"inspect"}}),
+    ];
+    let (history, _) = parse_v3_records(events.into_iter());
+    let [ref parent] = *history.as_slice() else {
+      return Err("expected one parent turn".into());
+    };
+    equal(parent.at, Some(1000))?;
+    equal(parent.actions.as_slice(), [Action {
+      at:             Some(1250),
+      duration_ms:    None,
+      kind:           "subagent".into(),
+      raw_tool_name:  Some("review".into()),
+      state:          Some("Pending".into()),
+      input:          Some(json!({"subAgentName":"review","prompt":"inspect"})),
+      output:         None,
+      sub_session_id: Some("child".into()),
+      terminal:       None,
+      result:         None,
+    }])
   }
 
   #[test]

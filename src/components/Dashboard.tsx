@@ -3,21 +3,18 @@ import { For, Show, createMemo, createSignal, Switch, Match } from "solid-js";
 import { Coins, Layers, CalendarDays, Code, SlidersHorizontal, ArrowLeft } from "@lucide/solid";
 import { Efficiency } from "./Efficiency";
 import { ActivityHeatmap, Trend } from "./ActivityHeatmap";
-import { SortControl } from "./Sidebar";
+import { tableOrder, type Columns } from "./Table";
 import { useInspector } from "../lib/inspector";
 import {
   activeTime,
   aggregate,
   count,
-  compare,
   rangeLabel,
   sum,
   type Row,
-  type Sort,
-  type Totals,
 } from "../lib/scope";
 import { calendar, formatDay } from "../lib/activity";
-import { formatDuration } from "../lib/format";
+import { formatCount, formatDuration } from "../lib/format";
 import { statusLabel } from "../lib/workflow";
 
 const percent = (a: number | null, b: number | null) => (a == null || !b ? "—" : count((a * 100) / b) + "%");
@@ -50,6 +47,7 @@ function DataNote() {
   const fallback = () => x.report().rows.filter((r) => r.fallback).length;
   return (
     <div class="pills muted">
+      <Show when={x.hasTokens()}>
       <span>
         {count(stats().coverage)} of {count(stats().sessions)} sessions report tokens
       </span>
@@ -65,8 +63,12 @@ function DataNote() {
         </button>
       </Show>
       {stats().estimated && <span class="warning">Includes estimated tokens</span>}
+      </Show>
+      <span title="Sum of recorded metering entries. Session text and tool output are never priced by the inspector.">
+        {formatCount(x.report().rows.filter((r) => r.credits != null).length, "session")} with recorded credits
+      </span>
       {stats().creditsEstimated && <span class="warning">Includes estimated credits</span>}
-      {fallback() > 0 && <span>{fallback()} sessions include activity dated by session metadata</span>}
+      {fallback() > 0 && <span>{count(fallback())} sessions include activity dated by session metadata</span>}
     </div>
   );
 }
@@ -91,14 +93,14 @@ function Indicators(props: { tokens: boolean }) {
           value: a.input,
           prev: b?.input,
           icon: ArrowLeft,
-          detail: count(a.cached, true) + " cached",
+          detail: count(a.cached) + " cached",
         },
         {
           title: "Output",
           value: a.output,
           prev: b?.output,
           icon: Code,
-          detail: count(a.reasoning, true) + " reasoning",
+          detail: count(a.reasoning) + " reasoning",
         },
         {
           title: "Cache writes",
@@ -140,9 +142,9 @@ function Indicators(props: { tokens: boolean }) {
         value: calendar(current().rows, current().range).active,
         prev: old ? calendar(old.rows, old.range).active : undefined,
         icon: CalendarDays,
-        detail: count(a.turns) + " executions",
+        detail: formatCount(a.turns, "execution"),
       },
-    ];
+    ].filter((item) => item.title !== "Tokens" || x.hasTokens());
   });
   return (
     <div class="kpis">
@@ -166,7 +168,7 @@ function Indicators(props: { tokens: boolean }) {
                 <Icon size={15} />
                 {entry.title}
               </span>
-              <strong>{count(entry.value, true)}</strong>
+              <strong>{count(entry.value)}</strong>
               <small>{entry.detail}</small>
               {entry.prev !== undefined && <small>{change(entry.value, entry.prev)} vs. prior period</small>}
             </button>
@@ -176,28 +178,19 @@ function Indicators(props: { tokens: boolean }) {
     </div>
   );
 }
-const columns: Record<string, Sort> = {
-  Session: "name",
-  Activity: "date",
-  Tokens: "tokens",
-  Credits: "credits",
-  Duration: "duration",
-  Failures: "failures",
+const sessionColumns: Columns<Row> = {
+  Session: (r) => r.title, Project: (r) => r.project, Activity: (r) => r.date || null,
+  Input: (r) => r.input, Output: (r) => r.output, Tokens: (r) => r.tokens,
+  Credits: (r) => r.credits, Duration: (r) => r.duration, Failures: (r) => r.failures,
 };
+const columnsFor = <T,>(columns: Columns<T>, tokens: boolean) =>
+  Object.keys(columns).filter((k) => tokens || !["Input", "Output", "Tokens", "Median"].includes(k));
 export function SessionTable(props: { rows: Row[]; title?: string; limit?: number }) {
   const x = useInspector();
-  const size = () => props.limit ?? x.pageSize();
-  const ordered = createMemo(() =>
-    props.limit
-      ? [...props.rows].sort((a, b) =>
-          compare(a, b, { by: x.view() === "tokens" ? "tokens" : "credits", asc: false }),
-        )
-      : props.rows,
-  );
-  function sort(by: Sort) {
-    const order = x.prefs().sessions;
-    x.save({ sessions: { by, asc: order.by === by ? !order.asc : false } });
-  }
+  const [extra, setExtra] = createSignal(0);
+  const size = () => props.limit ? props.limit + extra() : x.pageSize();
+  const table = tableOrder(props.limit ? "Credits" : "Activity");
+  const ordered = createMemo(() => table.sort(props.rows, sessionColumns));
   const pick = (r: Row) => {
     if (!r.archived) x.open(r.workspaceId, r.id);
   };
@@ -207,36 +200,10 @@ export function SessionTable(props: { rows: Row[]; title?: string; limit?: numbe
         <h3>
           {props.title ?? "Sessions"} · {count(props.rows.length)}
         </h3>
-        {!props.limit && <SortControl which="sessions" />}
       </div>
       <div class="tableWrap">
         <table>
-          <thead>
-            <tr>
-              {[
-                "Session",
-                "Project",
-                "Activity",
-                "Input",
-                "Output",
-                "Tokens",
-                "Credits",
-                "Duration",
-                "Failures",
-              ].map((name) => (
-                <th>
-                  {columns[name] && !props.limit ? (
-                    <button onClick={() => sort(columns[name]!)}>
-                      {name}
-                      {x.prefs().sessions.by === columns[name] ? (x.prefs().sessions.asc ? " ↑" : " ↓") : ""}
-                    </button>
-                  ) : (
-                    name
-                  )}
-                </th>
-              ))}
-            </tr>
-          </thead>
+          <table.Headers names={columnsFor(sessionColumns, x.hasTokens())} text={["Session", "Project"]} />
           <tbody>
             <For each={ordered().slice(0, size())}>
               {(r) => (
@@ -261,18 +228,20 @@ export function SessionTable(props: { rows: Row[]; title?: string; limit?: numbe
                   </td>
                   <td title={r.path}>{r.project}</td>
                   <td title={new Date(r.date).toLocaleString()}>{r.date ? formatDay(r.date) : "—"}</td>
-                  <td>{count(r.input, true)}</td>
-                  <td>{count(r.output, true)}</td>
+                  <Show when={x.hasTokens()}>
+                  <td>{count(r.input)}</td>
+                  <td>{count(r.output)}</td>
                   <td title={count(r.tokens)}>
                     {r.estimated ? "≈" : ""}
-                    {count(r.tokens, true)}
+                    {count(r.tokens)}
                   </td>
+                  </Show>
                   <td>
                     {r.creditsEstimated ? "≈" : ""}
                     {count(r.credits)}
                   </td>
                   <td>{r.duration != null ? formatDuration(r.duration) : "—"}</td>
-                  <td class={r.failures ? "bad" : ""}>{r.failures}</td>
+                  <td class={r.failures ? "bad" : ""}>{count(r.failures)}</td>
                 </tr>
               )}
             </For>
@@ -280,7 +249,7 @@ export function SessionTable(props: { rows: Row[]; title?: string; limit?: numbe
         </table>
       </div>
       <Show when={size() < ordered().length}>
-        <button class="link" onClick={() => x.setPageSize((n) => n + 50)}>
+        <button class="link" onClick={() => (props.limit ? setExtra : x.setPageSize)((n) => n + 50)}>
           Show more sessions
         </button>
       </Show>
@@ -290,16 +259,21 @@ export function SessionTable(props: { rows: Row[]; title?: string; limit?: numbe
 function BreakdownTable(props: { project?: boolean }) {
   const x = useInspector();
   const [dimension, setDimension] = createSignal<Breakdown>(props.project ? "project" : "model");
-  const [sort, setSort] = createSignal<"sessions" | "tokens" | "credits" | "failures">(
-    x.view() === "tokens" ? "tokens" : "credits",
-  );
+  const table = tableOrder("Credits");
+  const columns: Columns<ReturnType<typeof inspect>> = {
+    Name: (r) => r.name, Sessions: (r) => r.stats.sessions,
+    Input: (r) => r.stats.input, Output: (r) => r.stats.output, Tokens: (r) => r.stats.tokens,
+    Median: (r) => r.stats.median, Credits: (r) => r.stats.credits,
+    "Credit share": (r) => x.report().stats.credits ? r.stats.credits : null,
+    "Failure rate": (r) => r.stats.tools.length ? r.stats.failures / r.stats.tools.length : null,
+  };
   const [expanded, setExpanded] = createSignal(false);
   const entries = createMemo(() => {
     const data =
       dimension() === "project"
         ? x.report().selected.map((p) => ({ ...inspect(p.rows, p.name), paths: p.paths }))
         : grouped(x.report().rows, dimension());
-    return data.sort((a, b) => (b.stats[sort()] ?? -1) - (a.stats[sort()] ?? -1));
+    return table.sort(data, columns);
   });
   function show(entry: ReturnType<typeof inspect>) {
     if (dimension() === "project") {
@@ -335,36 +309,10 @@ function BreakdownTable(props: { project?: boolean }) {
             <option value="interaction">Interaction modes</option>
           </select>
         )}
-        <select
-          aria-label="Rank by"
-          value={sort()}
-          onChange={(e) => setSort(e.currentTarget.value as ReturnType<typeof sort>)}
-        >
-          <option value="sessions">Sessions ↓</option>
-          <option value="tokens">Tokens ↓</option>
-          <option value="credits">Credits ↓</option>
-          <option value="failures">Failures ↓</option>
-        </select>
       </div>
       <div class="tableWrap">
         <table>
-          <thead>
-            <tr>
-              {[
-                "Name",
-                "Sessions",
-                "Input",
-                "Output",
-                "Tokens",
-                "Median",
-                "Credits",
-                "Share",
-                "Failures",
-              ].map((t) => (
-                <th>{t}</th>
-              ))}
-            </tr>
-          </thead>
+          <table.Headers names={columnsFor(columns, x.hasTokens())} text={["Name"]} />
           <tbody>
             <For each={entries().slice(0, expanded() ? undefined : 6)}>
               {(entry) => (
@@ -375,12 +323,14 @@ function BreakdownTable(props: { project?: boolean }) {
                     </button>
                   </td>
                   <td>{count(entry.stats.sessions)}</td>
-                  <td>{count(entry.stats.input, true)}</td>
-                  <td>{count(entry.stats.output, true)}</td>
-                  <td>{count(entry.stats.tokens, true)}</td>
-                  <td>{count(entry.stats.median, true)}</td>
+                  <Show when={x.hasTokens()}>
+                    <td>{count(entry.stats.input)}</td>
+                    <td>{count(entry.stats.output)}</td>
+                    <td>{count(entry.stats.tokens)}</td>
+                    <td>{count(entry.stats.median)}</td>
+                  </Show>
                   <td>{count(entry.stats.credits)}</td>
-                  <td>{percent(entry.stats[sort()], x.report().stats[sort()])}</td>
+                  <td>{percent(entry.stats.credits, x.report().stats.credits)}</td>
                   <td>{percent(entry.stats.failures, entry.stats.tools.length)}</td>
                 </tr>
               )}
@@ -390,7 +340,7 @@ function BreakdownTable(props: { project?: boolean }) {
       </div>
       {entries().length > 6 && (
         <button class="link" onClick={() => setExpanded(!expanded())}>
-          {expanded() ? "Show fewer" : "Show all " + entries().length}
+          {expanded() ? "Show fewer" : "Show all " + count(entries().length)}
         </button>
       )}
       <For each={entries().filter((entry) => x.drill() === dimension() + " · " + entry.name)}>
@@ -437,16 +387,34 @@ function Permissions() {
 }
 export function Tools() {
   const x = useInspector();
+  const table = tableOrder("Calls");
   const [expanded, setExpanded] = createSignal(false);
-  const groups = createMemo(() => {
-    const map = new Map<string, Totals["tools"]>();
+  const summary = createMemo(() => {
+    const map = new Map<string, {
+      name: string; calls: number; success: number; error: number; pending: number; unknown: number;
+      repeated: number; duration: number | null;
+    }>();
+    const categories = new Map<string, number>();
     for (const op of x.report().stats.tools) {
-      const list = map.get(op.name) ?? [];
-      list.push(op);
-      map.set(op.name, list);
+      let row = map.get(op.name);
+      if (!row) {
+        row = { name: op.name, calls: 0, success: 0, error: 0, pending: 0, unknown: 0, repeated: 0, duration: null };
+        map.set(op.name, row);
+      }
+      row.calls++;
+      row[op.state]++;
+      if (op.repeated) row.repeated++;
+      if (op.durationMs != null) row.duration = (row.duration ?? 0) + op.durationMs;
+      if (op.error) categories.set(op.error, (categories.get(op.error) ?? 0) + 1);
     }
-    return [...map].sort((a, b) => b[1].length - a[1].length);
+    return { groups: [...map.values()], categories: [...categories].sort((a,b) => b[1] - a[1]) };
   });
+  const groups = () => summary().groups;
+  const columns: Columns<ReturnType<typeof groups>[number]> = {
+    Tool: (r) => r.name, Calls: (r) => r.calls, Success: (r) => r.success, Failures: (r) => r.error,
+    Pending: (r) => r.pending, Unknown: (r) => r.unknown, Repeated: (r) => r.repeated, "Wait time": (r) => r.duration,
+  };
+  const ordered = createMemo(() => table.sort(groups(), columns));
   const failures = createMemo(() =>
     x
       .scope()
@@ -470,19 +438,10 @@ export function Tools() {
       </div>
       <div class="tableWrap">
         <table>
-          <thead>
-            <tr>
-              {["Tool", "Calls", "Success", "Failures", "Pending", "Unknown", "Repeated", "Wait time"].map(
-                (t) => (
-                  <th>{t}</th>
-                ),
-              )}
-            </tr>
-          </thead>
+          <table.Headers names={Object.keys(columns)} text={["Tool"]} />
           <tbody>
-            <For each={groups().slice(0, expanded() ? undefined : 6)}>
-              {([name, calls]) => {
-                const duration = sum(calls.map((c) => c.durationMs));
+            <For each={ordered().slice(0, expanded() ? undefined : 6)}>
+              {({name, calls, duration, success, error, pending, unknown, repeated}) => {
                 return (
                   <tr>
                     <td>
@@ -496,11 +455,7 @@ export function Tools() {
                         {name}
                       </button>
                     </td>
-                    <td>{count(calls.length)}</td>
-                    {["success", "error", "pending", "unknown"].map((state) => (
-                      <td>{count(calls.filter((c) => c.state === state).length)}</td>
-                    ))}
-                    <td>{calls.filter((c) => c.repeated).length}</td>
+                    {[calls, success, error, pending, unknown, repeated].map((value) => <td>{count(value)}</td>)}
                     <td>{duration == null ? "—" : formatDuration(duration)}</td>
                   </tr>
                 );
@@ -515,10 +470,10 @@ export function Tools() {
         </button>
       )}
       <div class="pills">
-        {[...new Set(x.report().stats.tools.flatMap((t) => (t.error ? [t.error] : [])))].map((category) => (
+        {summary().categories.map(([category, occurrences]) => (
           <button class="pill" onClick={() => x.setDrill(category)}>
             {category.replaceAll("_", " ")} ·{" "}
-            {x.report().stats.tools.filter((t) => t.error === category).length}
+            {count(occurrences)}
           </button>
         ))}
       </div>
@@ -542,7 +497,7 @@ export function Tools() {
             }
           >
             {r.title}
-            <small>{r.failures} failures</small>
+            <small>{count(r.failures)} failures</small>
           </button>
         )}
       </For>
@@ -578,8 +533,8 @@ function Context() {
       <h3>Context and duration</h3>
       <div class="pills">
         <span>Peak {stats().peak == null ? "—" : count(stats().peak) + "%"}</span>
-        <span>· {stats().compactions} compactions</span>
-        <span>· {stats().resets} resets</span>
+        <span>· {count(stats().compactions)} compactions</span>
+        <span>· {count(stats().resets)} resets</span>
       </div>
       <span class="muted">
         Recorded execution time · {stats().active == null ? "—" : formatDuration(stats().active!)} · Active
@@ -603,7 +558,7 @@ function Context() {
 export function Dashboard() {
   const x = useInspector(),
     scope = x.report;
-  const tokens = () => x.view() === "tokens";
+  const tokens = () => x.view() === "tokens" && x.hasTokens();
   const enabled = (name: string) => x.prefs().panels.includes(name);
   const dates = createMemo(() => calendar(scope().rows, scope().range));
   const summary = () => scope().stats;
@@ -688,7 +643,7 @@ export function Dashboard() {
           <Show when={tokens() || (enabled("Projects") && scope().selected.length === 1)}>
             <SessionTable
               rows={scope().rows}
-              title={tokens() ? "Sessions" : "Top sessions by credits"}
+              title="Sessions"
               {...(tokens() ? {} : { limit: 6 })}
             />
           </Show>
@@ -708,7 +663,7 @@ export function Dashboard() {
             <section class="card">
               <h3>Workflows and subagents</h3>
               <p>
-                {scope().workflows.length} runs · {summary().subagents} subagent calls
+                {count(scope().workflows.length)} runs · {count(summary().subagents)} subagent calls
               </p>
               <For each={scope().workflows}>
                 {(entry) => (

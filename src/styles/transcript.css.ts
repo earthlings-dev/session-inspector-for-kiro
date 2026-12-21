@@ -4,7 +4,7 @@ import { accents, caption, ellipsis, line, mono, prose, row, stack, surface, tin
 
 export const split = style({ display: "flex", height: "100%" });
 export const scroll = style({ flex: 1, overflowY: "auto", minWidth: 0 });
-export const transcript = style({ ...stack, gap: 20, padding: 24, margin: "auto", maxWidth: 896 });
+export const transcript = style({ ...stack, gap: 20, padding: "16px 22px", width: "100%", minWidth: 0 });
 export const paneWidth = createVar();
 export const pane = style({
   ...stack,

@@ -141,12 +141,12 @@ pub(in crate::backend) fn measure<T>(path: &Path, source: Source, reduce: impl F
   );
   file.seek(SeekFrom::Start(start)).map_err(|error| error.to_string()).map(drop)?;
   let reader = BufReader::new((&mut file).take(stamp.1.saturating_sub(start)));
-  let (rows, consumed) = parse_lines(reader, source, &mut usage, |parsed| match parsed {
+  let range = parse_lines(reader, source, &mut usage, |parsed| match parsed {
     Some(record) => events.push(slim(record)),
     None => invalid = invalid.saturating_add(1),
   })
   .map_err(|error| error.to_string())?;
-  let end = start.saturating_add(consumed);
+  let end = start.saturating_add(range.consumed);
   let result = reduce(&events, invalid);
   let weight = end.saturating_add(u64::try_from(events.len()).unwrap_or(u64::MAX).saturating_mul(1536));
   if weight <= LIMIT && fs::metadata(path).is_ok_and(|fresh| fresh.len() == stamp.1 && fresh.modified().ok() == Some(stamp.0)) {
@@ -158,7 +158,7 @@ pub(in crate::backend) fn measure<T>(path: &Path, source: Source, reduce: impl F
         checkpoint: saved,
         events,
         invalid,
-        text: Some((start, rows)),
+        text: range.rows.map(|rows| (start, rows)),
         weight,
       });
     }
@@ -274,6 +274,21 @@ mod tests {
   /// Measure the complete records and leave their text for the index writer.
   fn read(path: &Path) -> TestResult<(usize, u64)> {
     Ok(measure(path, Source::Unified, |events, invalid| (events.len(), invalid))?)
+  }
+
+  #[test]
+  fn replay_leaves_partial_lines_pending_and_rejects_malformed_complete_lines() -> TestResult {
+    let roots = session_paths();
+    fs::create_dir_all(&roots.cli_sessions_dir)?;
+    let path = roots.cli_sessions_dir.join("partial.jsonl");
+    let mut file = File::create(&path)?;
+    let mut usage = Usage::default();
+    file.write_all(b"{\"payload\":")?;
+    equal(read(&path)?, (0, 0))?;
+    equal(take(&path, &file.metadata()?, 0, &mut usage), Some((Vec::new(), 0)))?;
+    file.write_all(b"bad}\n")?;
+    equal(read(&path)?, (0, 1))?;
+    equal(take(&path, &file.metadata()?, 0, &mut usage), None)
   }
 
   #[test]

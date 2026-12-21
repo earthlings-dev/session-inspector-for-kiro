@@ -13,6 +13,7 @@ import { ProjectsView } from "./components/ProjectsView";
 import { UpdateBanner } from "./components/UpdateBanner";
 import type { Source } from "./lib/source";
 import type { Facts } from "./lib/scope";
+import { count } from "./lib/format";
 import { workflowIndex } from "./lib/workflow";
 import { Inspector, buildInspector, useInspector } from "./lib/inspector";
 import * as s from "./styles/shell.css.ts";
@@ -76,6 +77,8 @@ export interface Action {
   at?: number | null;
   durationMs?: number | null;
   actionType: string;
+  result?: string;
+  terminal?: { id: number; message: number; action: number };
   hasOutput?: boolean;
   outputKey?: { position: number; action: number };
   rawToolName?: string;
@@ -151,7 +154,7 @@ function Body() {
         </Show>
         <main class={s.main}>
           <div class={s.content({ transcript: detail() })} ref={x.attach}>
-            <ScrollIndicator />
+            <Show when={!detail()}><ScrollIndicator /></Show>
             <Switch>
               <Match when={x.view() === "workspaces"}>
                 <Workspaces />
@@ -175,7 +178,7 @@ function Body() {
                 <section class="page">
                   <header class="between">
                     <h2>Sessions</h2>
-                    <span class="muted">{x.scope().rows.length.toLocaleString()} in view</span>
+                    <span class="muted">{count(x.scope().rows.length)} in view</span>
                   </header>
                   <SessionTable rows={x.scope().rows} />
                 </section>

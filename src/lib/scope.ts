@@ -1,5 +1,6 @@
 /** Apply one date window and path policy to session samples before grouping and sorting the sidebar and dashboards. */
 import type { Source, Workspace, WorkflowRun } from "../App";
+export { count } from "./format";
 
 /** Null means the source supplied no count. Cache and reasoning fields never increase the reported total. */
 export interface Tokens {
@@ -108,6 +109,7 @@ export interface Filters {
   end: string;
   hour?: number | null;
   rules: Rule[];
+  resultRules?: Rule[];
   paths: string[];
   source: string;
   model: string;
@@ -128,6 +130,7 @@ export function defaults(): Filters {
     start: "",
     end: "",
     rules: [],
+    resultRules: [],
     paths: [],
     source: "",
     model: "",
@@ -288,10 +291,34 @@ export function eligible(path: string, rules: Rule[]) {
 export const sessionKey = (workspaceId: string, id: string) => JSON.stringify([workspaceId, id]);
 export const labelPath = (path: string) => normalize(path).split("/").pop() || path || "Unknown";
 export const inRange = (time: number, r: Range) => time >= r.from && time < r.to;
-export const count = (n: number | null | undefined, compact = false) =>
-  n == null
-    ? "—"
-    : n.toLocaleString(undefined, { notation: compact ? "compact" : "standard", maximumFractionDigits: 2 });
+/** Compare raw values and keep unavailable measurements at the end in either direction. */
+export type Cell = string | number | null | undefined;
+const names = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
+export function compareCells(a: Cell, b: Cell, asc: boolean) {
+  if (a == null || b == null) return Number(a == null) - Number(b == null);
+  const delta = typeof a === "number" && typeof b === "number" ? a - b : names.compare(String(a), String(b));
+  return asc ? delta : -delta;
+}
+
+export function resultLabel(value: string) {
+  return value.trim().toLowerCase().replace(/[_\s-]+/g, " ");
+}
+/** Match the same error classes the reliability report shows, without reading private tool output. */
+export function resultFilter(rules: Rule[] = []) {
+  const active = rules.filter((r) => r.enabled && r.value.trim()).map((r) => ({ ...r, value: resultLabel(r.value) }));
+  if (!active.length) return undefined;
+  const cache = new Map<string, boolean>();
+  return (result: string) => {
+    if (!cache.has(result)) cache.set(result, eligible(resultLabel(result), active));
+    return cache.get(result)!;
+  };
+}
+export function filterSamples(samples: Sample[], accept: ReturnType<typeof resultFilter>) {
+  if (!accept) return samples;
+  return samples.map((sample) => sample.tools?.length
+    ? { ...sample, tools: sample.tools.filter((t) => accept(t.error || t.state)) }
+    : sample);
+}
 export function sum(values: (number | null | undefined)[]) {
   let result: number | null = null;
   for (const value of values) if (value != null) result = (result ?? 0) + value;
@@ -407,13 +434,7 @@ export function compare(a: Row | Project, b: Row | Project, order: Order) {
   };
   const left = value(a),
     right = value(b);
-  if (left == null || right == null)
-    return Number(left == null) - Number(right == null) || a.key.localeCompare(b.key);
-  const cmp =
-    typeof left === "string"
-      ? left.localeCompare(String(right), undefined, { numeric: true })
-      : left - Number(right);
-  return (order.asc ? cmp : -cmp) || a.key.localeCompare(b.key);
+  return compareCells(left, right, order.asc) || a.key.localeCompare(b.key);
 }
 export interface HistoryData {
   workspaces: Workspace[];
@@ -496,6 +517,7 @@ export function projectView(
   for (const group of groups) for (const path of group.paths) aliases.set(path, group);
   const projects = new Map<string, Project>();
   const checked = new Set(f.paths);
+  const accept = resultFilter(f.resultRules);
   const makeProject = (path: string) => {
     const alias = aliases.get(path);
     const key = alias ? JSON.stringify(alias.paths) : path;
@@ -521,7 +543,8 @@ export function projectView(
     const created = facts?.created || s.date;
     const all = facts?.samples ?? [];
     const prior = m && measurements.get(m);
-    const reuse = prior?.from === range.from && prior.to === range.to && prior.date === s.date;
+    const reuse = prior?.from === range.from && prior.to === range.to && prior.date === s.date &&
+      prior.filters.resultRules === f.resultRules;
     if (
       reuse &&
       prior.header === s &&
@@ -532,7 +555,7 @@ export function projectView(
       if (withinLimits(prior.row, f)) makeProject(path).rows.push(prior.row);
       return;
     }
-    const samples = reuse ? prior.totals.samples : all.filter((point) => inRange(point.at ?? s.date, range));
+    const samples = reuse ? prior.totals.samples : filterSamples(all.filter((point) => inRange(point.at ?? s.date, range)), accept);
     if (!samples.length && !inRange(created, range) && !inRange(s.date, range)) return;
     const totals = reuse ? prior.totals : summarize(samples);
     const date = samples.reduce(

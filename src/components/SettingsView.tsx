@@ -56,8 +56,10 @@ export function SettingsView() {
           <span>
             {count(rows().filter((r) => r.permission === "Unknown").length)} unknown permissions in scope
           </span>
-          <span>{count(rows().filter((r) => r.tokens == null).length)} missing token totals in scope</span>
-          <span>{count(rows().filter((r) => r.estimated).length)} estimated token counts in scope</span>
+          <Show when={x.hasTokens()}>
+            <span>{count(rows().filter((r) => r.tokens == null).length)} missing token totals in scope</span>
+            <span>{count(rows().filter((r) => r.estimated).length)} estimated token counts in scope</span>
+          </Show>
         </div>
         <p class="muted">
           Detected sources · {[...new Set(x.data().workspaces.map((w) => w.source))].join(", ") || "None"} ·

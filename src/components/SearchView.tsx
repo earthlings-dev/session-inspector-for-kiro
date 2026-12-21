@@ -70,6 +70,7 @@ export function SearchView() {
             : {
                 ...scope.range,
                 label: "Tool search",
+                hiddenResults: x.hiddenResults(),
                 sessions: Object.fromEntries(
                   scope.rows.filter((r) => !r.archived).map((r) => [r.id, r.workspaceId]),
                 ),
@@ -198,7 +199,7 @@ export function SearchView() {
                 <button class="control" disabled={!x.page()} onClick={() => x.setPage((p) => p - 1)}>
                   Previous
                 </button>
-                Page {x.page() + 1} / {Math.max(1, Math.ceil(found().total / size))}
+                Page {count(x.page() + 1)} / {count(Math.max(1, Math.ceil(found().total / size)))}
                 <button
                   class="control"
                   disabled={(x.page() + 1) * size >= found().total}

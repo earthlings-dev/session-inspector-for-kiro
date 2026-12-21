@@ -40,6 +40,13 @@ export async function messagePage(handle: number, positions: number[]) {
   );
   for (const { index, entry, outputs } of rows) {
     let i = 0;
+    for (const action of outputs) {
+      const call = entry.actions?.[action];
+      if (call) {
+        call.hasOutput = true;
+        call.outputKey = { position: index, action };
+      }
+    }
     for (const block of entry.blocks ?? [])
       if (block.type === "action") {
         if (outputs.includes(i)) {
@@ -66,6 +73,7 @@ export async function getSubagentSession(sessionId: string, subSessionId: string
 
 /** Map session IDs to their original workspace IDs for one bounded analyst run. */
 export interface ReportSelection {
+  hiddenResults?: string[];
   sessions: Record<string, string>;
   from: number;
   to: number;

@@ -1,6 +1,7 @@
 import { createEffect, createSignal, For, Show } from "solid-js";
 import { History, ExternalLink, LoaderCircle, RefreshCw, Trash2 } from "@lucide/solid";
 import { message } from "../lib/application";
+import { count } from "../lib/format";
 import { useLatestRequest } from "../lib/useLatestRequest";
 import * as s from "../styles/tools.css.ts";
 import * as ui from "../styles/base.css.ts";
@@ -27,9 +28,9 @@ function formatDate(ms: number): string {
 }
 
 function formatBytes(n: number): string {
-  if (n < 1024) return `${n} B`;
-  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
-  return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+  if (n < 1024) return count(n) + " B";
+  if (n < 1024 * 1024) return count(n / 1024) + " KB";
+  return count(n / (1024 * 1024)) + " MB";
 }
 
 export function AnalysesView(props: { reloadKey: string | undefined }) {

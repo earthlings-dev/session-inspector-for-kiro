@@ -211,6 +211,8 @@ fn desktop() -> tauri::Result<()> {
       commands::search_tools,
       commands::reindex_sessions,
       search::progress::index_status,
+      search::cleanup::review_sessions,
+      search::cleanup::manage_failed_sessions,
       commands::search_index_stats,
       commands::archived_sessions,
     ]);

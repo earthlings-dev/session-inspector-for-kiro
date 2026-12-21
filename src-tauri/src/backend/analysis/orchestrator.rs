@@ -329,10 +329,11 @@ mod tests {
       reserve_local_cli(root)?;
       write_ide(&paths::resolve(), "project", 10, &json!({"sessionId":"chosen"}))?;
       let mut scope = Selection {
-        from:     10,
-        to:       11,
-        label:    "Selected day".into(),
-        sessions: BTreeMap::new(),
+        hidden_results: Vec::new(),
+        from:           10,
+        to:             11,
+        label:          "Selected day".into(),
+        sessions:       BTreeMap::new(),
       };
       let run_report = |chosen: &Selection| selected(chosen, None, Some("/bin/echo"));
       let rejection = Some("Choose at least one on-disk session in a valid interval");

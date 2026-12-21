@@ -19,8 +19,6 @@ import {
 createGlobalTheme(":root", tone, colors);
 globalStyle("*", {
   boxSizing: "border-box",
-  scrollbarWidth: "thin",
-  scrollbarColor: `${tone.line} transparent`,
 });
 globalStyle("html", { colorScheme: "dark", fontFamily: "Inter, system-ui, sans-serif", lineHeight: 1.5 });
 globalStyle("body", { color: tone.text, background: tone.canvas, margin: 0 });
@@ -41,7 +39,7 @@ globalStyle("button:focus-visible, input:focus-visible, select:focus-visible", {
 globalStyle("svg", { flexShrink: 0, verticalAlign: "middle" });
 globalStyle("code, pre", { fontFamily: mono });
 globalStyle("::-webkit-scrollbar", { width: 8, height: 8 });
-globalStyle("::-webkit-scrollbar-thumb", { background: tone.line, borderRadius: 6 });
+globalStyle("::-webkit-scrollbar-thumb", { borderRadius: 6 });
 const turn = keyframes({ to: { transform: "rotate(360deg)" } });
 export const failure = style({ color: tone.critical });
 export const spinner = style({ animation: `${turn} 1s linear infinite` });

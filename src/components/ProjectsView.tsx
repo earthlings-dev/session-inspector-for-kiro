@@ -86,7 +86,7 @@ export function ProjectsView() {
               x.organize(null, chosen());
             }}
           >
-            <Merge size={14} /> Merge {chosen().length || ""}
+            <Merge size={14} /> Merge {chosen().length ? count(chosen().length) : ""}
           </button>
         </div>
       </header>
@@ -123,7 +123,7 @@ export function ProjectsView() {
           Select visible
         </button>
         <span role="status">
-          {chosen().length} selected · {hidden()} hidden by search or scope
+          {count(chosen().length)} selected · {count(hidden())} hidden by search or scope
         </span>
         <Show when={chosen().length}>
           <button class="control" onClick={() => pin(chosen(), true)}>
@@ -171,9 +171,8 @@ export function ProjectsView() {
                     {entry.project
                       ? formatCount(entry.project.stats.sessions, "session") +
                         " · " +
-                        count(entry.project.stats.tokens, true) +
-                        " tokens · " +
-                        count(entry.project.stats.credits, true) +
+                        (x.hasTokens() ? count(entry.project.stats.tokens) + " tokens · " : "") +
+                        count(entry.project.stats.credits) +
                         " cr"
                       : "Outside current filters"}
                   </span>

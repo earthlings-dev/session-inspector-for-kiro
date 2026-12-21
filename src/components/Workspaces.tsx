@@ -3,6 +3,7 @@ import { createMemo, createSignal, For, Show } from "solid-js";
 import { aggregate, count, labelPath, normalize, type Row, type Scope } from "../lib/scope";
 import { useInspector } from "../lib/inspector";
 import { Dashboard, SessionTable } from "./Dashboard";
+import { tableOrder, type Columns } from "./Table";
 import { amount, calendar, series, formatDay } from "../lib/activity";
 
 function partition(scope: Scope, groups: boolean) {
@@ -25,37 +26,55 @@ function partition(scope: Scope, groups: boolean) {
     stats: aggregate(rows),
   }));
 }
-const columns = {
-  name: "Workspace",
-  sessions: "Sessions",
-  turns: "Executions",
-  tokens: "Tokens",
-  credits: "Credits",
-  failures: "Failures",
-  date: "Last active",
-};
-type Column = keyof typeof columns;
-const ratio = (a: number | null, b: number) => (a == null || !b ? "—" : count(a / b, true));
+const ratio = (a: number | null, b: number | null) => (a == null || !b ? null : a / b);
 
 /** Selecting an individual directory reuses the filtered dashboard and its drill-downs. */
 export function Workspaces() {
   const x = useInspector();
-  const [sort, setSort] = createSignal<{ key: Column; asc: boolean }>({ key: "date", asc: false });
+  const table = tableOrder("Last active");
   const [limit, setLimit] = createSignal(50);
   const groups = () => x.workMode() === "groups";
-  const items = createMemo(() => {
-    const { key, asc } = sort();
-    return [...partition(x.scope(), groups())].sort((a, b) => {
-      if (key === "name") return a.name.localeCompare(b.name) * (asc ? 1 : -1);
-      const left = a.stats[key],
-        right = b.stats[key];
-      if (left == null || right == null) return Number(left == null) - Number(right == null);
-      return (left - right) * (asc ? 1 : -1);
-    });
-  });
   const old = createMemo(
     () => new Map((x.previous() ? partition(x.previous()!, groups()) : []).map((p) => [p.key, p.stats])),
   );
+  const data = createMemo(() => partition(x.scope(), groups()).map((item) => {
+    const s = item.stats, before = old().get(item.key);
+    const delta = (key: "credits" | "tokens") =>
+      s[key] == null || before?.[key] == null ? null : s[key] - before[key];
+    const distinct = (key: "model" | "permission") => [...new Set(item.rows.map((r) => r[key]))].join(", ");
+    return {
+      ...item,
+      values: {
+        Workspace: item.name, Sessions: s.sessions, Executions: s.turns, Tokens: s.tokens,
+        Credits: s.credits, Failures: s.failures, "Last active": s.date || null,
+        "Credit share": ratio(s.credits, x.scope().stats.credits),
+        "Tokens / session": ratio(s.tokens, s.coverage),
+        "Credits / session": ratio(s.credits, item.rows.filter((r) => r.credits != null).length),
+        "Failure rate": ratio(s.failures, s.tools.length),
+        "Prior credits": before?.credits, "Change in credits": delta("credits"), "Change in tokens": delta("tokens"),
+        Models: distinct("model"), Permissions: distinct("permission"),
+      },
+    };
+  }));
+  type Item = ReturnType<typeof data>[number];
+  const columns = createMemo(() => {
+    const result: Columns<Item> = {};
+    for (const key of Object.keys(data()[0]?.values ?? {}) as (keyof Item["values"])[]) {
+      if (!x.hasTokens() && /tokens/i.test(key)) continue;
+      if (!x.previous() && /^(Prior|Change)/.test(key)) continue;
+      result[key] = (r) => r.values[key];
+    }
+    return result;
+  });
+  const items = createMemo(() => table.sort(data(), columns()));
+  function display(key: string, item: Item) {
+    const value = columns()[key]?.(item);
+    if (typeof value === "string") return value;
+    if (value == null) return "—";
+    if (key === "Last active") return new Date(value).toLocaleString();
+    if (key === "Credit share" || key === "Failure rate") return count(value * 100) + "%";
+    return (key.startsWith("Change") && value > 0 ? "+" : "") + count(value);
+  }
   const single = () => x.filters().paths.length > 0 && items().length === 1;
   const lines = createMemo(() => {
     if (x.filters().paths.length === 0 || items().length < 2 || !x.scope().rows.length) return [];
@@ -120,7 +139,7 @@ export function Workspaces() {
           <section class="card">
             <div class="between">
               <h3>
-                {items().length}{" "}
+                {count(items().length)}{" "}
                 {groups()
                   ? items().length === 1
                     ? "project"
@@ -133,35 +152,10 @@ export function Workspaces() {
             </div>
             <div class="tableWrap">
               <table>
-                <thead>
-                  <tr>
-                    {(Object.keys(columns) as Column[]).map((key) => (
-                      <th>
-                        <button
-                          onClick={() =>
-                            setSort({ key, asc: sort().key === key ? !sort().asc : key === "name" })
-                          }
-                        >
-                          {columns[key]}
-                          {sort().key === key ? (sort().asc ? " ↑" : " ↓") : ""}
-                        </button>
-                      </th>
-                    ))}
-                    <th>Credit share</th>
-                    <th>Tokens / session</th>
-                    <th>Credits / session</th>
-                    <th>Failure rate</th>
-                    <th>Prior credits</th>
-                    <th>Change in credits</th>
-                    <th>Change in tokens</th>
-                    <th>Models</th>
-                    <th>Permissions</th>
-                  </tr>
-                </thead>
+                <table.Headers names={Object.keys(columns())} text={["Workspace", "Models", "Permissions"]} />
                 <tbody>
                   <For each={items().slice(0, limit())}>
                     {(item) => {
-                      const s = item.stats;
                       return (
                         <tr>
                           <td>
@@ -170,34 +164,7 @@ export function Workspaces() {
                             </button>
                             <small class="pathText">{item.paths.join(" · ")}</small>
                           </td>
-                          <td>{count(s.sessions)}</td>
-                          <td>{count(s.turns)}</td>
-                          <td>{count(s.tokens, true)}</td>
-                          <td>{count(s.credits)}</td>
-                          <td>{count(s.failures)}</td>
-                          <td>{s.date ? new Date(s.date).toLocaleString() : "—"}</td>
-                          <td>
-                            {s.credits != null && x.scope().stats.credits
-                              ? count((s.credits * 100) / x.scope().stats.credits!) + "%"
-                              : "—"}
-                          </td>
-                          <td>{ratio(s.tokens, s.coverage)}</td>
-                          <td>{ratio(s.credits, item.rows.filter((r) => r.credits != null).length)}</td>
-                          <td>{s.tools.length ? ratio(s.failures * 100, s.tools.length) + "%" : "—"}</td>
-                          <td>{count(old().get(item.key)?.credits)}</td>
-                          {(["credits", "tokens"] as const).map((metric) => {
-                            const earlier = old().get(item.key)?.[metric],
-                              current = s[metric];
-                            return (
-                              <td>
-                                {earlier == null || current == null
-                                  ? "—"
-                                  : (current > earlier ? "+" : "") + count(current - earlier, true)}
-                              </td>
-                            );
-                          })}
-                          <td>{[...new Set(item.rows.map((r) => r.model))].join(", ")}</td>
-                          <td>{[...new Set(item.rows.map((r) => r.permission))].join(", ")}</td>
+                          <For each={Object.keys(columns()).slice(1)}>{(key) => <td>{display(key, item)}</td>}</For>
                         </tr>
                       );
                     }}
@@ -213,7 +180,7 @@ export function Workspaces() {
           </section>
           <Show when={lines().length}>
             <section class="card">
-              <h3>Session trends · first {lines().length} in table order</h3>
+              <h3>Session trends · first {count(lines().length)} in table order</h3>
               <svg viewBox="-2 0 604 104" class="comparison" aria-label="Sessions per period by workspace">
                 <For each={lines()}>
                   {(row) => (
@@ -233,7 +200,7 @@ export function Workspaces() {
                     <button
                       class="link"
                       style={{ color: row.color }}
-                      title={row.points.map((pt) => formatDay(pt.date) + " · " + pt.n).join(" · ")}
+                      title={row.points.map((pt) => formatDay(pt.date) + " · " + count(pt.n)).join(" · ")}
                       onClick={() => x.showProject(row.p.paths)}
                     >
                       {row.p.name}

@@ -877,10 +877,11 @@ mod tests {
       )?;
     }
     let scope = Selection {
-      from:     10,
-      to:       20,
-      label:    "Sample".into(),
-      sessions: [("sess_one".into(), "unified:L3dvcms".into())].into(),
+      hidden_results: Vec::new(),
+      from:           10,
+      to:             20,
+      label:          "Sample".into(),
+      sessions:       [("sess_one".into(), "unified:L3dvcms".into())].into(),
     };
     equal(scope.read(&paths, "sess_excluded").is_err(), true)?;
     let detail = scope.read(&paths, "sess_one")?;

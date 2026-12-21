@@ -44,23 +44,35 @@ impl Budget {
   }
 }
 
-/// Limit bulk reads even when the host reports many logical CPUs.
+/// Leave one logical CPU available for the UI and SQLite writer on multicore hosts.
+#[allow(
+  clippy::single_call_fn,
+  reason = "The process budget owns the CPU reservation policy for all workers."
+)]
+fn capacity(available: usize) -> usize {
+  available.saturating_sub(1).max(1)
+}
+
+/// Share the host's available capacity across all bulk work.
 static BUDGET: LazyLock<Budget> = LazyLock::new(|| {
-  let available = thread::available_parallelism().map_or(1, NonZeroUsize::get);
+  let available = capacity(thread::available_parallelism().map_or(1, NonZeroUsize::get));
   #[cfg(test)]
   let limit = env::var("KIRO_BENCH_WORKERS")
     .ok()
     .and_then(|raw| raw.parse().ok())
-    .unwrap_or(8);
+    .unwrap_or(available);
   #[cfg(not(test))]
-  let limit = 8;
+  let limit = available;
   Budget {
     first: FairMutex::new(()),
-    extra: (1..available.saturating_sub(1).max(1).min(limit))
-      .map(|_| FairMutex::new(()))
-      .collect(),
+    extra: (1..available.min(limit)).map(|_| FairMutex::new(())).collect(),
   }
 });
+
+/// Maximum reader count available to this pass.
+pub(super) fn readers() -> usize {
+  BUDGET.extra.len().saturating_add(1)
+}
 
 thread_local! {
   /// A nested operation borrows its parent's slot.
@@ -107,7 +119,7 @@ pub(super) fn map<T: Sync, R: Send>(inputs: &[T], apply: impl Fn(&T) -> R + Sync
 )]
 pub(super) fn background<T: Sync>(inputs: &[T], before: impl Fn() + Sync, apply: impl Fn(&T) + Sync) {
   let jobs = Mutex::new(inputs.iter());
-  workers(inputs.len().min(BUDGET.extra.len().saturating_add(1)), || {
+  workers(inputs.len().min(readers()), || {
     loop {
       let Some(input) = jobs.lock().next() else { break };
       before();
@@ -137,6 +149,14 @@ mod tests {
   use super::*;
   use crate::backend::test_support::TestResult;
   use crate::backend::test_support::equal;
+
+  #[test]
+  fn capacity_includes_high_core_hosts_and_preserves_single_core_progress() -> TestResult {
+    equal([1, 2, 10, 32, 96].map(capacity), [1, 1, 9, 31, 95])?;
+    // The channel and worker pool must use every configured slot, including the caller.
+    let slots = once(&BUDGET.first).chain(BUDGET.extra.iter());
+    equal(readers(), slots.count())
+  }
 
   #[test]
   fn nested_batches_share_capacity_and_keep_input_order() -> TestResult {

@@ -16,10 +16,16 @@ Open the inspector on the machine where you use Kiro. The sidebar shows projects
 2. Open **Path rules**, choose **Exclude** and **Directory and descendants**, and enter `/projects/archive`. Review the match count before applying the rule. This excludes `/projects/archive/app` and keeps `/projects/archive-old`. **Starts with** matches both. Multiple include rules admit any matching path, and exclusions win. Disabled rules have no effect.
 3. Use **Views** to save this selection with its rules, sort settings, and dashboard sections. **Reset** clears the current filters. Saved views and project definitions remain available.
 4. In **Search**, enter a phrase such as `"retry budget"`. Choose prompts, replies, or all messages. **Tool calls** scans names and arguments in the selected files on demand. This can take longer on large histories. Archived results have excerpts only.
-5. Click an excerpt to open the conversation. **Raw** shows the source text. **Rendered** formats headings, lists, tables, and code. Check the message types you want to see. **Tool calls** shows inputs, and **Tool results** lets you inspect output on expansion. Open a subagent inside its parent turn or choose **Side by side**. Use the prompt and error arrows or the colored markers beside the transcript to jump. Use **Back** to return to the original view.
+5. Click an excerpt to open the conversation. **Raw** shows the source text. **Rendered** formats headings, lists, tables, and code. Check the message types you want to see. **Tool calls** shows inputs, and **Tool results** lets you inspect output on expansion. Open a subagent inside its parent turn or choose **Side by side**. Use the prompt and error arrows or choose **Show markers** to jump from the colored marks beside the transcript. Use **Back** to return to the original view.
 6. For a workflow step, use the bar above the transcript to move between steps or return to the launching session. The session ID menu copies the ID or a CLI resume command.
 
 ### Navigate and find messages
+
+Click a column heading to sort the complete table, including rows below **Show more**. Click again to reverse the order. Missing measurements stay last. The sidebar has independent project and session orders.
+
+Use **Tool results** in the top toolbar to include or exclude categories such as `http forbidden` and `http unauthorized`. Rules apply to individual tool calls. Other calls, prompts, replies, and recorded usage remain visible. Use **More → Has failures** to restrict sessions to those with failures left after filtering.
+
+Long messages start with a preview. Choose **Expand message** for one block or **Expand messages** for the conversation. Copy and Find use the full text. Terminal updates link to their command when the running process and the update share an explicit terminal ID.
 
 **Workspaces** compares directories in the active selection. Switch to **Combined projects** to compare local groups instead. Click a row name to open the scoped dashboard. With multiple paths selected, the trend chart follows the first six items in table order. For a previous-period comparison, turn on **Compare prior** in Overview and choose a period other than **All time**.
 
@@ -36,9 +42,11 @@ Open the inspector on the machine where you use Kiro. The sidebar shows projects
 
 ### Organize projects
 
+Check multiple projects and choose **Merge selected** in the sidebar. Right-click a project or open its three-dot menu for merge, rename, and management actions. **Manage Projects** starts scoped to your sidebar selection when one exists. Turn off **Current scope only** to add other directories. Checking paths in the manager leaves the sidebar selection alone.
+
 Open **Manage Projects** from the gear or choose **Manage** in the sidebar. Search for a path, check it, and search again to add paths from another result list. The input’s clear button keeps the checked paths. **Clear all** resets both the checks and the management search. **Current scope only** restricts the inventory. Use **Merge** to name a group, **Pin** to move it up, or **View** to navigate to it. **Detach** returns one path to the list. **Split all** restores all members. **Rename / edit** changes membership, including moving paths from another group. The inspector applies path rules to the original directories before grouping them. New sessions under an existing member path join the group automatically.
 
-For example, select only `/projects/api` in the sidebar, then merge that directory with `/projects/web` in Manage Projects. A partial checkbox appears beside the group. The reports still include only `/projects/api`. Check the whole group to include both directories, or expand it to choose individual members. Undoing a merge or split leaves the current selection alone. To clear a selection saved by an earlier version, use **Clear selection** in the sidebar.
+For example, select only `/projects/api` in the sidebar, turn off **Current scope only** in Manage Projects, and merge that directory with `/projects/web`. A partial checkbox appears beside the group. The reports still include only `/projects/api`. Check the whole group to include both directories, or expand it to choose individual members. Undoing a merge or split leaves the current selection alone. Use **Clear selection** in the sidebar to return to all projects.
 
 The inspector saves project names, memberships, pins, filter settings, saved searches, and saved views in local webview storage. These changes leave Kiro's session files, workspace paths, and resume locations intact. A saved search includes its text. Clear sensitive searches with the adjacent remove button.
 
@@ -46,7 +54,9 @@ The inspector saves project names, memberships, pins, filter settings, saved sea
 
 **Overview** shows individual sessions for a single project and a comparison across several projects. Use **Customize** to choose sections. Select a heatmap cell or trend bar to open its sessions. The calendar keeps weekdays on the vertical axis. Up to seven days use hourly columns, and longer ranges use calendar weeks with date, month, or year labels. **Time of week** combines the same weekday and hour across dates. Select a cell to choose a contributing date. Hatched cells indicate missing measurements. Dates follow the machine's local calendar. A session that spans several days counts once in the period and can appear on several days. Where an event time is unavailable, the inspector uses the session activity date. An open conversation retains its full history for context.
 
-**Tokens** distinguishes input, output, cached input, cache writes, and reasoning when the source exposes those counters. Cache and reasoning details do not increase the total. The coverage line counts sessions with totals. A dash means the data is unavailable. A zero means the source reported zero. Kiro stream estimates appear separately. Credits and context occupancy cannot establish a token count.
+**Tokens** appears when the current selection contains positive input, output, or total token counts. Histories with only absent or zero counters omit the token columns and tab. Cache and reasoning details do not increase the total. Kiro stream estimates appear separately. Credits and context occupancy cannot establish a token count.
+
+**Credits** sums recorded metering entries. The timeline shows the amount attributed to each execution. The inspector never prices JSON, tool output, or message length. Local records may contain estimates or omit usage, so the total can differ from an account statement.
 
 **Efficiency** calculates rates from sessions that report both quantities. The review list flags repeated commands, failed tools, frequent compactions, high context use, and unusually expensive or long sessions. High credit rates use the 95th percentile within each model when at least five observations exist. Select a flagged session to investigate.
 
@@ -62,6 +72,10 @@ The permission display distinguishes automatic approvals, automatic acceptance o
 | **Gear → Index & Data Health** | Shows source availability, the latest check, index counts, and gaps in the selected measurements. |
 | **Settings → Update search index** | Updates new and changed messages, keeps archived matches, and reruns the current search. |
 | **Settings → Rebuild index** | Clears the index and repopulates it from files still on disk. **Archived matches are lost.** |
+| **Index & Data Health → Review files** | Inspect failed sessions after indexing stops. A surviving header or shared IDE list entry can point to a missing transcript even after a rebuild. Retry failed reads first. |
+| **Prune** | Moves the selected session's metadata and any remaining log to adjacent files ending in `.inspector-pruned`. Removes its cached measurements and indexed text. Only the matching entry moves out of a shared IDE list. |
+| **Restore** | Returns pruned files to their original locations. Existing files take precedence. A missing log stays missing. |
+| **Delete permanently** | After confirmation, deletes the listed metadata and remaining log, including pruned files if selected. This cannot be undone. Other sessions and separate execution logs stay in place. |
 | **Settings → Show non-unified sessions** | Chooses all formats or only Unified sessions in the global toolbar. |
 
 <details>
@@ -95,13 +109,13 @@ The desktop [watcher](src-tauri/src/backend/sessions/live.rs) collects native fi
 
 The catalog expires 30 seconds after a scan finishes. The next request starts a new scan, and manual refresh bypasses the wait. Both paths reuse headers whose file size and modification time match. The [dashboard](src-tauri/src/backend/sessions/dashboard.rs) can also reuse saved IDE execution summaries and usage from fully indexed unified traces after checking the files.
 
-Tauri runs blocking reads off the UI thread. Bulk operations share [up to eight workers per process](src-tauri/src/backend/parallel.rs), including nested work. [Local statistics](src-tauri/src/backend/analysis.rs) select sessions by activity first, summarize up to 512 at a time, and combine the results in input order.
+Tauri runs blocking reads off the UI thread. Bulk operations share a [process-wide reader budget](src-tauri/src/backend/parallel.rs) based on available logical CPUs, reserving one on multicore hosts. [Local statistics](src-tauri/src/backend/analysis.rs) select sessions by activity first, summarize up to 512 at a time, and combine the results in input order.
 
 ### What happens when Kiro appends a message
 
 Upstream tracks a byte offset but reads the whole changed trace into memory. This fork's [indexer](src-tauri/src/backend/search/indexer.rs) checks the file identity and samples the first and last blocks of the previously indexed portion of the file. If the [checkpoint](src-tauri/src/backend/search/checkpoint.rs) matches, it seeks to the saved offset and parses new, complete JSONL records. A partial final line waits for its newline. Truncation, a failed checkpoint match, or a changed IDE session file triggers a fresh read of that session.
 
-Readers stream completed results through a bounded queue. The writer collects up to 128 results and closes a batch early after 4 MiB of text or a short wait. A single large session can exceed that threshold. The writer commits messages, a row ID lookup, timestamps, metadata, and a cursor together under a per-session savepoint. A resumable migration builds the lookup for existing messages in groups of 8,192 rows. Replacement deletes only the mapped rows for that session, including when a checkpoint format changes. The desktop shows indexing progress, and searches can read committed batches while indexing continues.
+Readers stream completed results through a bounded queue. The writer collects up to 128 results and closes a batch early after 4 MiB of text or a short wait. A single large session can exceed that threshold. The writer commits messages, a row ID lookup, timestamps, metadata, and cursors together. A statement failure rolls the batch back before retrying with per-session savepoints. A resumable migration builds the lookup for existing messages in groups of 8,192 rows. Replacement deletes only the mapped rows for that session. A full rebuild recreates the full-text table. Searches can read committed batches during indexing.
 
 ### Opening a long conversation
 
@@ -141,7 +155,7 @@ The test prints microseconds and parsed byte counts for the current build. See [
 
 Browsing, dashboards, search, and the `stats` command run locally. The app stores its SQLite database in `dev.kiro.sessions-inspector/search/index.sqlite` under your system's application data directory. Search indexes prompt and reply text and skips tool calls and results. The same database caches measurement summaries with tool names, durations, outcomes, and counts. The [CLI replay buffer](src-tauri/src/backend/search/indexer/replay.rs) can reuse a validated prefix and share newly parsed text with search. It lives in memory only.
 
-**Deleting a session leaves its indexed text searchable.** After an incremental refresh, an archived result still shows snippets, but you can no longer open its transcript. Use **Settings → Rebuild index** to drop all archived results from the index.
+**Removing a session outside the inspector leaves its indexed text searchable.** After an incremental refresh, an archived result still shows snippets, but you can no longer open its transcript. **Settings → Rebuild index** drops all archived results. **Prune** and **Delete permanently** remove the selected failed sessions from search directly.
 
 ### Optional analysis with Kiro CLI
 

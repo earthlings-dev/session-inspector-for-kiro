@@ -1,5 +1,6 @@
 /** Render a safe Markdown subset as text and typed DOM elements. Session content never supplies HTML, active links, or remote resources. */
-import { createSignal } from "solid-js";
+import { createSignal, For } from "solid-js";
+import { tableOrder, type Columns } from "./Table";
 import { Check, Copy } from "@lucide/solid";
 
 export async function copyText(text: string) {
@@ -112,26 +113,30 @@ function blocks(text: string) {
       );
     } else if (line.includes("|") && /^\s*\|?\s*:?-{3,}:?\s*\|/.test(lines[i] ?? "")) {
       i++;
-      const rows = [];
+      const rows: string[][] = [];
       while (lines[i]?.includes("|")) rows.push(cells(lines[i++]!));
+      const table = tableOrder("");
+      const labels = cells(line);
+      const columns: Columns<string[]> = {};
+      labels.forEach((_, index) => {
+        columns[index] = (row) => {
+          const value = row[index];
+          if (!value) return null;
+          return /^-?\d+(,\d{3})*(\.\d+)?%?$/.test(value) ? Number(value.replace(/[,%]/g, "")) : value;
+        };
+      });
       result.push(
         <div class="tableWrap">
           <table>
-            <thead>
-              <tr>
-                {cells(line).map((cell) => (
-                  <th>{inline(cell)}</th>
-                ))}
-              </tr>
-            </thead>
+            <table.Headers names={Object.keys(columns)} labels={labels} text={Object.keys(columns)} />
             <tbody>
-              {rows.map((r) => (
+              <For each={table.sort(rows, columns)}>{(r) => (
                 <tr>
                   {r.map((cell) => (
                     <td>{inline(cell)}</td>
                   ))}
                 </tr>
-              ))}
+              )}</For>
             </tbody>
           </table>
         </div>,

@@ -1,4 +1,5 @@
 //! Page the open transcript. Every page and output belongs to an immutable revision.
+use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::mem;
 use std::sync::Arc;
@@ -9,12 +10,14 @@ use serde::Serialize;
 use serde_json::Value;
 use serde_json::json;
 
+use super::analysis::ToolState;
 use super::parallel::blocking;
 use super::sessions::catalog;
 use super::sessions::live;
 use super::sessions::paths;
 use super::sessions::types::HistoryMsg;
 use super::sessions::types::SessionDetail;
+use super::sessions::types::Terminal;
 
 /// Tie the session identity to a generation and its immutable transcript.
 type Generation = (u64, String, Arc<[HistoryMsg]>);
@@ -29,6 +32,66 @@ struct Cache {
 }
 /// Hold only open transcripts in process memory.
 static CACHE: LazyLock<Mutex<Cache>> = LazyLock::new(|| Mutex::new(Cache::default()));
+
+/// Read only transport fields before the command's own output begins.
+fn terminal_id(record: &Value) -> Option<u64> {
+  if let Some(id) = record.get("session_id") {
+    return id.as_u64().or_else(|| id.as_str()?.parse().ok());
+  }
+  let text = record.as_str()?;
+  if text.starts_with('{') {
+    return serde_json::from_str::<Value>(text)
+      .ok()
+      .filter(Value::is_object)
+      .as_ref()
+      .and_then(terminal_id);
+  }
+  text
+    .lines()
+    .take_while(|line| *line != "Output:")
+    .find_map(|line| line.strip_prefix("Process running with session ID ")?.trim().parse().ok())
+}
+
+/// Keep calls in their original position, linking only explicitly matching terminal IDs.
+pub(super) fn annotate(history: &mut [HistoryMsg]) {
+  let mut active = HashMap::new();
+  let exited = |out: &Value| {
+    out.get("exit_code").is_some_and(Value::is_number)
+      || out.as_str().is_some_and(|text| {
+        text
+          .lines()
+          .take_while(|line| *line != "Output:")
+          .any(|line| line.starts_with("Process exited with code "))
+      })
+  };
+  for (message, entry) in history.iter_mut().enumerate() {
+    for (action, call) in entry.actions.iter_mut().enumerate() {
+      call.result = Some(ToolState::from(&*call).label());
+      let name = call.raw_tool_name.as_deref().unwrap_or(&call.kind);
+      if name == "exec_command"
+        && let Some(id) = call.output.as_ref().and_then(terminal_id)
+      {
+        let terminal = Terminal {
+          id,
+          message,
+          action,
+        };
+        active.extend([(id, terminal)]);
+        call.terminal = Some(terminal);
+      }
+      if name != "write_stdin" {
+        continue;
+      }
+      let Some(id) = call.input.as_ref().and_then(terminal_id) else {
+        continue;
+      };
+      call.terminal = active.get(&id).copied();
+      if call.output.as_ref().is_some_and(exited) {
+        let _finished = active.remove(&id);
+      }
+    }
+  }
+}
 
 /// Resolve a page against its original generation.
 fn load(handle: u64) -> Result<Arc<[HistoryMsg]>, String> {
@@ -60,6 +123,7 @@ pub(super) struct Outline {
   reason = "The cache publishes each message outline together with its generation."
 )]
 fn outline(mut meta: SessionDetail, workspace: &str, previous: Option<u64>) -> Outline {
+  annotate(&mut meta.history);
   let history: Arc<[HistoryMsg]> = mem::take(&mut meta.history).into();
   let key = format!("{}:{workspace}:{}", workspace.len(), meta.session_id);
   let mut cache = CACHE.lock();
@@ -76,7 +140,7 @@ fn outline(mut meta: SessionDetail, workspace: &str, previous: Option<u64>) -> O
   let prefix = earlier.map_or(0, |old| old.iter().zip(history.iter()).take_while(|pair| pair.0 == pair.1).count());
   let entries=history.iter().skip(prefix).map(|message|json!({
     "role":message.role,"at":message.at,"content":"","hasText":!message.content.is_empty(),"deferred":true,
-    "actions":message.actions.iter().map(|action|json!({"actionType":action.kind,"actionState":action.state,"subSessionId":action.sub_session_id,"hasOutput":action.output.is_some()})).collect::<Vec<_>>()
+    "actions":message.actions.iter().map(|action|json!({"actionType":action.kind,"actionState":action.state,"subSessionId":action.sub_session_id,"hasOutput":action.output.is_some(),"result":action.result,"terminal":action.terminal})).collect::<Vec<_>>()
   })).collect();
   Outline {
     meta,
@@ -112,6 +176,8 @@ fn page_entry(history: &[HistoryMsg], i: usize) -> Result<Value, String> {
   let mut outputs = Vec::new();
   for (index, action) in entry.actions.iter().enumerate() {
     let mut projected = super::sessions::types::Action {
+      result:         action.result,
+      terminal:       action.terminal,
       at:             action.at,
       duration_ms:    action.duration_ms,
       kind:           action.kind.clone(),
@@ -170,8 +236,14 @@ pub(super) async fn tool_output(handle: u64, position: usize, action: usize) -> 
   reason = "The Find field invokes this command through Tauri."
 )]
 #[tauri::command]
-pub(super) async fn find_messages(handle: u64, query: String, types: Vec<String>, errors: bool) -> Result<Vec<usize>, String> {
-  blocking(move || search(handle, &query, &types, errors)).await
+pub(super) async fn find_messages(
+  handle: u64,
+  query: String,
+  types: Vec<String>,
+  errors: bool,
+  hidden_results: Option<Vec<String>>,
+) -> Result<Vec<usize>, String> {
+  blocking(move || search(handle, &query, &types, errors, &hidden_results.unwrap_or_default())).await
 }
 
 /// Search in-memory actions independently of the visible page.
@@ -179,7 +251,7 @@ pub(super) async fn find_messages(handle: u64, query: String, types: Vec<String>
   clippy::single_call_fn,
   reason = "The synchronous search borrows the query while its Tauri caller owns the request."
 )]
-fn search(handle: u64, query: &str, types: &[String], errors: bool) -> Result<Vec<usize>, String> {
+fn search(handle: u64, query: &str, types: &[String], errors: bool, hidden: &[String]) -> Result<Vec<usize>, String> {
   let text = query.to_lowercase().replace('"', "");
   let tokens: Vec<_> = text.split_whitespace().collect();
   let show = |name: &str| types.iter().any(|kind| kind == name);
@@ -199,6 +271,12 @@ fn search(handle: u64, query: &str, types: &[String], errors: bool) -> Result<Ve
         let role = if msg.role == "user" { "Prompts" } else { "Replies" };
         let hit = (!errors && show(role) && matches(&msg.content))
           || msg.actions.iter().any(|action| {
+            if action
+              .result
+              .is_some_and(|result| hidden.iter().any(|category| category == result))
+            {
+              return false;
+            }
             if errors && action.state.as_deref() != Some("Error") {
               return false;
             }
@@ -236,6 +314,57 @@ mod tests {
   use crate::backend::test_support::write_unified;
 
   #[test]
+  fn terminal_links_follow_sessions_across_messages_and_ignore_output_lookalikes() -> TestResult {
+    let call = |name: &str, input, output| Action {
+      kind: name.into(),
+      input: Some(input),
+      output: Some(output),
+      ..Action::default()
+    };
+    let mut history = [
+      HistoryMsg::default().project(vec![
+        call("exec_command", json!({}), json!("Process running with session ID 77\nOutput:\nhi")),
+        call("exec_command", json!({}), json!({"session_id":81})),
+        call(
+          "exec_command",
+          json!({}),
+          json!("Process exited with code 0\nOutput:\nProcess running with session ID 5"),
+        ),
+      ]),
+      HistoryMsg::default().project(vec![
+        call("write_stdin", json!({"session_id":81}), json!({"exit_code":1})),
+        call(
+          "write_stdin",
+          json!({"session_id":77}),
+          json!("Output:\nProcess exited with code 0"),
+        ),
+        call("write_stdin", json!({"session_id":81}), json!("closed")),
+        call("write_stdin", json!({"session_id":5}), json!("unrelated")),
+        call(
+          "write_stdin",
+          json!({"session_id":77}),
+          json!("Process exited with code 0\nOutput:\nfinished"),
+        ),
+        call("write_stdin", json!({"session_id":77}), json!("closed")),
+      ]),
+    ];
+    annotate(&mut history);
+    let [ref roots, ref next] = history;
+    let links = |msg: &HistoryMsg| msg.actions.iter().map(|action| action.terminal).collect::<Vec<_>>();
+    let left = Some(Terminal {
+      id:      77,
+      message: 0,
+      action:  0,
+    });
+    let right = Some(Terminal {
+      id:      81,
+      message: 0,
+      action:  1,
+    });
+    equal(links(roots), [left, right, None])?;
+    equal(links(next), [right, left, None, None, left, None])
+  }
+  #[test]
   fn find_respects_the_selected_speaker_action_and_result_state() -> TestResult {
     in_test_home(|_| {
       let roots = paths::resolve();
@@ -260,6 +389,10 @@ mod tests {
         });
       }
       let handle = outline(detail, key, None).handle;
+      equal(
+        search(handle, "build", &["Tool results".into()], true, &["other_error".into()])?,
+        Vec::<usize>::new(),
+      )?;
       let page = block_on(message_page(handle, vec![1]))?;
       let message = page.first().ok_or("Missing reply page")?;
       equal(message.get("outputs"), Some(&json!([0])))?;
@@ -284,7 +417,7 @@ mod tests {
         ("Tool calls", "absent", false, None),
         ("Replies", " \"\" ", false, None),
       ] {
-        let found = search(handle, query, &[category.to_owned()], errors)?;
+        let found = search(handle, query, &[category.to_owned()], errors, &[])?;
         equal((category, query, found.as_slice()), (category, query, expected.as_slice()))?;
       }
       Ok(())
@@ -319,7 +452,7 @@ mod tests {
       equal(block_on(tool_output(first.handle, 1, 0))?, json!("large response"))?;
       for (kind, expected) in [("Replies", vec![]), ("Tool results", vec![1])] {
         equal(
-          block_on(find_messages(first.handle, "response".into(), vec![kind.into()], false))?,
+          block_on(find_messages(first.handle, "response".into(), vec![kind.into()], false, None))?,
           expected,
         )?;
       }

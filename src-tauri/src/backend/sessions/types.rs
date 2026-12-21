@@ -128,10 +128,27 @@ pub(super) struct WorkflowNode {
   pub children:     Vec<Self>,
 }
 
+/// An explicit terminal session and the action that opened it within this transcript.
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+pub(in crate::backend) struct Terminal {
+  /// Terminal identifier from the running process record.
+  pub id:      u64,
+  /// Original message position.
+  pub message: usize,
+  /// Original action position.
+  pub action:  usize,
+}
+
 /// A tool call or reasoning step within an assistant turn.
 #[derive(Debug, Clone, Serialize, Default, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub(in crate::backend) struct Action {
+  /// Derived before the reader defers the tool output.
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub result:         Option<&'static str>,
+  /// Matched shell and input stream within one conversation.
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub terminal:       Option<Terminal>,
   /// Time when the call started.
   pub at:             Option<i64>,
   /// Measured time to the matching result.

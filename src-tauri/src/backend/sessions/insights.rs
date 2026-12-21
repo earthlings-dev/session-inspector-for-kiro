@@ -37,7 +37,7 @@ pub(super) const fn is_credit(unit: &str) -> bool {
 
 /// Older records omit the unit on a credit charge.
 pub(super) fn credit(record: &Value) -> Option<f64> {
-  if !text_field(record, "unit").is_none_or(is_credit) {
+  if record.get("unit").is_some_and(|unit| !unit.as_str().is_some_and(is_credit)) {
     return None;
   }
   record.get("usage").or_else(|| record.get("value"))?.as_f64()

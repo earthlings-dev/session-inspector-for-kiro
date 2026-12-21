@@ -20,6 +20,7 @@ import {
   interval,
   normalize,
   projectView,
+  resultFilter,
   sessionKey,
   updateData,
   type Archive,
@@ -31,7 +32,7 @@ import {
   type Revision,
 } from "./scope";
 
-export type Panel = "rules" | "filters" | "projects" | "organize" | "save" | "layout" | "search" | "palette";
+export type Panel = "rules" | "results" | "filters" | "projects" | "organize" | "save" | "layout" | "search" | "palette";
 interface SavedView {
   name: string;
   filters: Filters;
@@ -100,7 +101,7 @@ function initial(unified: boolean): Preferences {
 export function buildInspector() {
   const { settings } = useApplication();
   const [prefs, setPrefs] = createSignal(initial(!settings.showNonUnified()));
-  const [view, setView] = createSignal<View>("dashboard");
+  const [destination, setView] = createSignal<View>("dashboard");
   const [now, setNow] = createSignal(Date.now());
   const [data, setData] = createSignal<HistoryData>({
     workspaces: [],
@@ -136,6 +137,22 @@ export function buildInspector() {
   const [drill, setDrill] = createSignal("");
   const [analysesVersion, setAnalysesVersion] = createSignal(0);
   const filters = createMemo(() => prefs().filters);
+  const resultRules = createMemo(() => filters().resultRules);
+  const acceptResult = createMemo(() => resultFilter(resultRules()));
+  const resultClasses = createMemo(() => {
+    const classes = new Map<string, number>();
+    for (const measurement of data().measurements.values())
+      for (const sample of measurement.facts.samples)
+        for (const tool of sample.tools ?? []) {
+          const key = tool.error || tool.state;
+          classes.set(key, (classes.get(key) ?? 0) + 1);
+        }
+    return classes;
+  });
+  const hiddenResults = createMemo(() => {
+    const accept = acceptResult();
+    return accept ? [...resultClasses().keys()].filter((key) => !accept(key)) : [];
+  });
   const groups = createMemo(() => prefs().groups);
   const pins = createMemo(() => prefs().pins);
   const projects = createMemo(() => prefs().projects);
@@ -168,6 +185,11 @@ export function buildInspector() {
     compare = buildScope(prior);
   // A sidebar change outside the selection should not invalidate charts or restart search.
   const report = createMemo(scope, { equals: (a, b) => a.rows === b.rows && a.range === b.range });
+  const hasTokens = createMemo(() => {
+    const stats = report().stats;
+    return [stats.tokens, stats.input, stats.output].some((v) => v != null && v > 0);
+  });
+  const view = createMemo<View>(() => destination() === "tokens" && !hasTokens() ? "dashboard" : destination());
   const compareEnabled = createMemo(() => prefs().compare);
   const previous = createMemo(() => (compareEnabled() && filters().period !== "all" ? compare() : null));
   const paths = createMemo(() =>
@@ -207,14 +229,17 @@ export function buildInspector() {
   const [savedName, setSavedName] = createSignal("");
   const [undoFilter, setUndoFilter] = createSignal<Filters | null>(null);
   const [recent, setRecent] = createSignal<Filters[]>([]);
-  const [reader, setReader] = createSignal({
-    find: "",
-    target: -1,
+  const readerState = (find = "", target = -1) => ({
+    find,
+    target,
     scroll: 0,
     expanded: new Set<string>(),
+    expandMessages: false,
+    messageOverrides: new Map<string, boolean>(),
     raw: false,
     timeline: false,
   });
+  const [reader, setReader] = createSignal(readerState());
   const [workMode, setWorkMode] = createSignal<"paths" | "groups">("paths");
   const [pageSize, setPageSize] = createSignal(50);
   function capture() {
@@ -285,7 +310,8 @@ export function buildInspector() {
     });
   }
   function navigate(next: View) {
-    if (view() === next) return;
+    if (next === "projects") setManagement((v) => ({ ...v, scoped: filters().paths.length > 0, term: "" }));
+    if (destination() === next) return;
     record();
     positions.set(view(), area?.scrollTop ?? 0);
     if (view() === "session" && selected()) closeSession();
@@ -308,6 +334,7 @@ export function buildInspector() {
     setUndoFilter(old);
     setRecent((list) => [old, ...list.filter((f) => f !== old)].slice(0, 6));
     save({ filters: { ...old, ...patch } });
+    if (patch.paths) setManagement((v) => ({ ...v, scoped: !!patch.paths?.length }));
     setPageSize(50);
     setPage(0);
     setDrill("");
@@ -335,7 +362,7 @@ export function buildInspector() {
       .filter((g) => g.paths.length);
     if (group) updated.push(group);
     organizeChange({ groups: updated });
-    setManagement((v) => ({ ...v, term: "", chosen: [], scoped: false }));
+    setManagement((v) => ({ ...v, term: "", chosen: [] }));
     if (group)
       requestAnimationFrame(() =>
         Array.from(document.querySelectorAll<HTMLElement>("[data-member]"))
@@ -376,14 +403,7 @@ export function buildInspector() {
   }
   function open(workspaceId: string, sessionId: string, term = "", position: number | null = null) {
     record();
-    setReader({
-      find: term,
-      target: position ?? -1,
-      scroll: 0,
-      expanded: new Set(),
-      raw: false,
-      timeline: false,
-    });
+    setReader(readerState(term, position ?? -1));
     const origin = view() === "session" ? (selected()?.origin ?? "session") : view();
     const target = { workspaceId, sessionId, term, position, origin };
     if (view() === "session" && !selected()) positions.set("session", area?.scrollTop ?? 0);
@@ -574,6 +594,10 @@ export function buildInspector() {
   });
   return {
     management,
+    hasTokens,
+    acceptResult,
+    resultClasses,
+    hiddenResults,
     setManagement,
     undoGroup,
     undoOrganization,

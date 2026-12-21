@@ -87,7 +87,7 @@ pub(super) fn collect(
         )
       },
     );
-    let stamp = format!("2:{:?}:{:?}:{extra:?}", files.get(&header), files.get(&body));
+    let stamp = format!("3:{:?}:{:?}:{extra:?}", files.get(&header), files.get(&body));
     if let Some(hit) = statement
       .as_mut()
       .and_then(|query| query.query_row(params![id, ws.id, stamp], |row| row.get::<_, Vec<u8>>(0)).ok())
