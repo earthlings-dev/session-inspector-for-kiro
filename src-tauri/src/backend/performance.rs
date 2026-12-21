@@ -132,23 +132,43 @@ fn mixed_history() -> TestResult {
     drop(payload);
     drop(initial);
     equal(measure("live_idle", || watch.poll(&roots, revision, false))??.is_none(), true)?;
+    if env::var_os("KIRO_BENCH_SESSIONS").is_some() {
+      let mut warm_watch = Watch::default();
+      let restored = measure("live_cached_startup", || warm_watch.poll(&roots, 0, false))??.ok_or("missing cached measurements")?;
+      equal(restored.changes.len(), count)?;
+    }
     let stats = measure("rebuild", || indexer::refresh(&roots, true))??;
     equal(stats.session_count, u64::try_from(count)?)?;
     let traces = mem::take(&mut *indexer::TRACE_READS.lock());
     equal(traces.len(), catalog::get(&roots).cli.len())?;
     equal(traces.iter().all(|&bytes| bytes > 0), true)?;
     drop(traces);
+    if env::var_os("KIRO_BENCH_SESSIONS").is_some() {
+      let conn = db::open()?;
+      conn.execute_batch("DELETE FROM message_rows; DELETE FROM index_capabilities; UPDATE index_state SET fingerprint='old'")?;
+      let upgraded = measure("legacy_index_upgrade", || indexer::refresh(&roots, false))??;
+      equal(upgraded.message_count, stats.message_count)?;
+      indexer::TRACE_READS.lock().clear();
+    }
     let warm = measure("unchanged", || indexer::refresh(&roots, false))??;
     equal(warm.message_count, stats.message_count)?;
     equal(indexer::TRACE_READS.lock().is_empty(), true)?;
     let trace = roots.cli_v3_sessions_dir.join("project/sess_0/messages.jsonl");
     let line = b"{\"payload\":{\"type\":\"user\",\"content\":\"newtoken\"}}\n";
-    fs::OpenOptions::new().append(true).open(trace)?.write_all(line)?;
+    let mut output = fs::OpenOptions::new().append(true).open(&trace)?;
+    output.write_all(line)?;
     let delta = measure("live_after_append", || watch.poll(&roots, revision, false))??.ok_or("missed append")?;
     equal(delta.changes.len(), 1)?;
     let appended = measure("append", || indexer::refresh(&roots, false))??;
     equal(appended.message_count, stats.message_count.saturating_add(1))?;
     equal(indexer::TRACE_READS.lock().as_slice(), [u64::try_from(line.len())?])?;
+    if env::var_os("KIRO_BENCH_SESSIONS").is_some() {
+      output.write_all(line)?;
+      let notification = measure("native_event", || watch.notify_append(&roots, &trace))??;
+      equal(notification.changes.len(), 1)?;
+      let latest = measure("targeted_index", || indexer::targeted(&roots, "sess_0"))??;
+      equal(latest.message_count, appended.message_count.saturating_add(1))?;
+    }
     let results = measure("search", || {
       query::search(&db::open()?, "newtoken", &SearchFilters::default(), 50, 0)
     })??;

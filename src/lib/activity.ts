@@ -6,6 +6,7 @@ export interface Bucket {
   to: number;
   sessions: Set<string>;
   samples: Sample[];
+  messages?: number;
 }
 export const formatDay = (time: number) =>
   new Date(time).toLocaleDateString(undefined, { month: "short", day: "numeric" });
@@ -37,7 +38,25 @@ export function amount(b: Bucket, metric: string) {
 /** Deduplicate sessions per day while preserving individual charges and explicit hourly timestamps. */
 export function calendar(rows: Row[], range: Range) {
   const days = new Map<string, Bucket>();
-  const hours = new Map<string, Bucket>();
+  const hours = new Map<number, Bucket>();
+  const weekly = Array.from({ length: 7 * 24 }, () => ({
+    from: 0,
+    to: 0,
+    sessions: new Set<string>(),
+    samples: [] as Sample[],
+    dates: new Map<number, Bucket>(),
+  }));
+  const seen = new Map<Bucket, Set<number>>();
+  function include(bucket: Bucket, row: Row, sample?: Sample) {
+    bucket.sessions.add(row.key);
+    if (!sample) return;
+    bucket.samples.push(sample);
+    if (sample.message == null) return;
+    const ids = seen.get(bucket) ?? new Set<number>();
+    if (!ids.has(sample.message)) bucket.messages = (bucket.messages ?? 0) + 1;
+    ids.add(sample.message);
+    seen.set(bucket, ids);
+  }
   const add = (row: Row, time: number, sample?: Sample) => {
     if (time <= 0 || time < range.from || time >= range.to) return;
     const key = dateKey(time);
@@ -47,23 +66,25 @@ export function calendar(rows: Row[], range: Range) {
       bucket = { from: start, to: addDays(start, 1), sessions: new Set(), samples: [] };
       days.set(key, bucket);
     }
-    bucket.sessions.add(row.key);
-    if (sample) bucket.samples.push(sample);
-    if (sample?.at != null && range.from > 0 && range.to - range.from <= 8 * 86400000) {
-      const start = new Date(time).setMinutes(0, 0, 0);
-      const hour = key + "-" + new Date(time).getHours();
-      const hourly = hours.get(hour) ?? {
-        from: start,
-        to: start + 3600000,
-        sessions: new Set<string>(),
-        samples: [] as Sample[],
-      };
-      hourly.sessions.add(row.key);
-      hourly.samples.push(sample);
-      hours.set(hour, hourly);
-    }
+    include(bucket, row, sample);
+    if (sample && sample.at == null) return;
+    const d = new Date(time);
+    const start = time - d.getMinutes() * 60000 - d.getSeconds() * 1000 - d.getMilliseconds();
+    const hour = d.getHours();
+    const slot = weekly[d.getDay() * 24 + hour]!;
+    const hourly = hours.get(start) ?? {
+      from: start,
+      to: start + 3600000,
+      sessions: new Set<string>(),
+      samples: [] as Sample[],
+    };
+    hours.set(start, hourly);
+    slot.dates.set(start, hourly);
+    include(slot, row, sample);
+    include(hourly, row, sample);
   };
   for (const row of rows) {
+    seen.clear();
     add(row, row.created);
     add(row, row.date);
     for (const sample of row.samples) add(row, sample.at ?? row.date, sample);
@@ -73,25 +94,16 @@ export function calendar(rows: Row[], range: Range) {
     end = midnight(range.to - 1);
   const length = Math.round((end - start) / 86400000) + 1;
   const daily: Bucket[] = [];
-  if (!range.to) return { daily, hourly: [], active: 0, length: 0 };
+  if (!range.to) return { daily, hourly: [], weekly, active: 0, length: 0 };
   for (let t = start; t <= end; t = addDays(t, 1))
     daily.push(days.get(dateKey(t)) ?? { from: t, to: addDays(t, 1), sessions: new Set(), samples: [] });
-  const hourly = hours.size
-    ? daily.flatMap((day) =>
-        Array.from({ length: 24 }, (_, hour) => {
-          const from = new Date(day.from).setHours(hour);
-          return (
-            hours.get(dateKey(day.from) + "-" + hour) ?? {
-              from,
-              to: from + 3600000,
-              sessions: new Set<string>(),
-              samples: [] as Sample[],
-            }
-          );
-        }),
-      )
-    : [];
-  return { daily, hourly, active: days.size, length };
+  const hourly: Bucket[] = [];
+  if (length <= 7 && range.from > 0) {
+    for (let t = start; t < range.to; t += 3600000)
+      if (t + 3600000 > range.from)
+        hourly.push(hours.get(t) ?? { from: t, to: t + 3600000, sessions: new Set(), samples: [] });
+  }
+  return { daily, hourly, weekly, active: days.size, length };
 }
 /** Coarser buckets union session IDs because a conversation can cross several days. */
 export function combine(daily: Bucket[], by: "week" | "month" | "year" | "day") {

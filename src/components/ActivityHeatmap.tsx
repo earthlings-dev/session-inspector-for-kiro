@@ -1,7 +1,7 @@
 /** Use the selected time range for both charts. Calendar cells zoom into sessions while trend columns use wider intervals for long histories. */
 import { createMemo, createSignal, For, Show } from "solid-js";
 import { CalendarDays } from "@lucide/solid";
-import { amount, combine, formatDay, series, zoom, type Bucket, type CalendarData } from "../lib/activity";
+import { amount, formatDay, series, zoom, type Bucket, type CalendarData } from "../lib/activity";
 import { count } from "../lib/scope";
 import { metrics, useInspector } from "../lib/inspector";
 import { formatDuration } from "../lib/format";
@@ -23,9 +23,7 @@ function description(bucket: Bucket, metric: string) {
     (metric === "Active time" && value !== null ? formatDuration(value) : count(value)) +
     " " +
     metric.toLowerCase() +
-    " · " +
-    bucket.sessions.size +
-    " sessions"
+    (metric === "Sessions" ? "" : " · " + bucket.sessions.size + " sessions")
   );
 }
 function drill(bucket: Bucket, x: ReturnType<typeof useInspector>) {
@@ -36,39 +34,77 @@ export function ActivityHeatmap(props: { calendar: CalendarData }) {
   const x = useInspector();
   const metric = () => x.prefs().metric;
   const [detail, setDetail] = createSignal("");
+  const [pattern, setPattern] = createSignal(false);
+  const [chosen, choose] = createSignal<number | null>(null);
+  const days = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
   const layout = createMemo(() => {
-    const { daily, length, hourly } = props.calendar;
-    const months = length > 370;
-    const strip = length <= 31;
-    const cells = hourly.length ? hourly : months ? combine(daily, length > 3650 ? "year" : "month") : daily;
-    const pad = strip || months ? 0 : new Date(cells[0]?.from ?? 0).getDay();
-    const rows = hourly.length ? 24 : strip || months ? 1 : 7;
-    const columns = Math.ceil((cells.length + pad) / rows);
-    const max = cells.reduce((max, c) => Math.max(max, amount(c, metric()) ?? 0), 1);
+    const { daily, hourly, weekly, length } = props.calendar;
+    const first = new Date(daily[0]?.from ?? 0).getDay();
+    const grid = pattern() || hourly.length > 0;
+    const rows = pattern() || !grid ? days : daily.map((b) => days[new Date(b.from).getDay()]!);
     const marks: { column: number; label: string }[] = [];
-    let prev = "",
-      last = -99;
-    cells.forEach((b, i) => {
-      const d = new Date(b.from),
-        column = Math.floor((i + pad) / rows);
-      const label = months
-        ? String(d.getFullYear())
-        : strip
-          ? length <= 7
-            ? d.toLocaleDateString(undefined, { weekday: "short", day: "numeric" })
-            : formatDay(b.from)
-          : d.toLocaleDateString(undefined, {
-              month: "short",
-              ...(d.getMonth() === 0 ? { year: "2-digit" } : {}),
-            });
-      if (label !== prev && column - last >= Math.ceil(columns / (strip ? 7 : 13))) {
-        marks.push({ column, label });
+    if (grid)
+      for (let h = 0; h < 24; h += 3) marks.push({ column: h, label: String(h).padStart(2, "0") + "h" });
+    else {
+      let last = -5,
+        month = -1;
+      daily.forEach((b, i) => {
+        const d = new Date(b.from),
+          column = Math.floor((i + first) / 7);
+        if (i > 0 && d.getDay() !== 0) return;
+        const short = length <= 100;
+        if (column - last < (short ? 2 : 3) || (!short && d.getMonth() === month)) return;
         last = column;
-        prev = label;
-      }
+        month = d.getMonth();
+        marks.push({
+          column,
+          label: short
+            ? formatDay(b.from)
+            : d.toLocaleDateString(undefined, {
+                month: "short",
+                ...(month === 0 || i === 0 ? { year: "2-digit" } : {}),
+              }),
+        });
+      });
+    }
+    const buckets = pattern() ? weekly : grid ? hourly : daily;
+    const cells = buckets.map((b, i) => {
+      const d = new Date(b.from);
+      const col = pattern() ? i % 24 : grid ? d.getHours() : Math.floor((i + first) / 7);
+      const row = pattern()
+        ? Math.floor(i / 24)
+        : grid
+          ? daily.findIndex((day) => b.from >= day.from && b.from < day.to)
+          : d.getDay();
+      const value = amount(b, metric());
+      return { b, i, col, row, value };
     });
-    return { cells, marks, pad, rows, columns, max };
+    const max = cells.reduce((n, item) => Math.max(n, item.value ?? 0), 0);
+    return {
+      cells,
+      marks,
+      rows,
+      max,
+      columns: grid ? 24 : Math.ceil((daily.length + first) / 7),
+      size: grid ? 25 : length <= 100 ? 29 : 17,
+    };
   });
+  function title(b: Bucket, row: number, col: number) {
+    const when = pattern()
+      ? days[row] + " · " + col.toString().padStart(2, "0") + ":00"
+      : description(b, metric());
+    return (
+      when +
+      (pattern() ? " · " + count(b.sessions.size) + " sessions" : "") +
+      " · " +
+      count(b.messages ?? 0) +
+      " messages · " +
+      ["Executions", "Tokens", "Credits", "Failures"]
+        .filter((m) => pattern() || m !== metric())
+        .map((m) => count(amount(b, m)) + " " + m.toLowerCase())
+        .join(" · ")
+    );
+  }
   return (
     <section class="card">
       <div class="between">
@@ -76,67 +112,96 @@ export function ActivityHeatmap(props: { calendar: CalendarData }) {
           <CalendarDays size={16} />
           Activity
         </h3>
-        <select
-          aria-label="Activity metric"
-          value={metric()}
-          onChange={(e) => x.save({ metric: e.currentTarget.value })}
-        >
-          {metrics.map((m) => (
-            <option>{m}</option>
-          ))}
-        </select>
+        <div class="line">
+          <select
+            aria-label="Calendar layout"
+            value={pattern() ? "week" : "calendar"}
+            onChange={(e) => {
+              setPattern(e.currentTarget.value === "week");
+              choose(null);
+              setDetail("");
+            }}
+          >
+            <option value="calendar">Calendar</option>
+            <option value="week">Time of week</option>
+          </select>
+          <select
+            aria-label="Activity metric"
+            value={metric()}
+            onChange={(e) => {
+              x.save({ metric: e.currentTarget.value });
+              setDetail("");
+            }}
+          >
+            {metrics.map((m) => (
+              <option>{m}</option>
+            ))}
+          </select>
+        </div>
       </div>
       <div
         class="calendar"
         style={{
-          "grid-template-columns": "34px repeat(" + Math.max(1, layout().columns) + ",minmax(7px,1fr))",
+          "grid-template-columns":
+            "40px repeat(" + Math.max(1, layout().columns) + ", minmax(13px," + layout().size + "px))",
+          "grid-template-rows": "18px repeat(" + layout().rows.length + ", auto)",
         }}
       >
         <For each={layout().marks}>
-          {(mark) => (
-            <small style={{ "grid-row": "1", "grid-column": String(mark.column + 2) }}>{mark.label}</small>
+          {(m) => <small style={{ "grid-column": String(m.column + 2), "grid-row": "1" }}>{m.label}</small>}
+        </For>
+        <For each={layout().rows}>
+          {(day, i) => (
+            <small class="dayLabel" style={{ "grid-column": "1", "grid-row": String(i() + 2) }}>
+              {day}
+            </small>
           )}
         </For>
-        <Show when={layout().rows === 7}>
-          {["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"].map((day, i) => (
-            <small style={{ "grid-column": "1", "grid-row": String(i + 2) }}>{i % 2 ? day : ""}</small>
-          ))}
-        </Show>
-        <Show when={layout().rows === 24}>
-          {Array.from({ length: 8 }, (_, i) => (
-            <small style={{ "grid-column": "1", "grid-row": String(i * 3 + 2) }}>{i * 3}h</small>
-          ))}
-        </Show>
         <For each={layout().cells}>
-          {(b, i) => {
-            const value = () => amount(b, metric());
-            const title = () => description(b, metric());
+          {(cell) => {
+            const label = () => title(cell.b, cell.row, cell.col);
             return (
               <button
-                aria-label={title()}
-                title={title()}
+                aria-label={label()}
+                title={label()}
+                class={cell.value == null && cell.b.sessions.size ? "unmeasured" : ""}
                 style={{
-                  "grid-column": String(2 + Math.floor((i() + layout().pad) / layout().rows)),
-                  "grid-row": String(2 + ((i() + layout().pad) % layout().rows)),
-                  height: layout().rows === 1 ? "48px" : "17px",
-                  background: palette[Math.ceil(Math.sqrt(Math.max(value() ?? 0, 0) / layout().max) * 4)],
+                  "grid-column": String(cell.col + 2),
+                  "grid-row": String(cell.row + 2),
+                  "background-color":
+                    palette[Math.ceil(Math.sqrt((cell.value ?? 0) / Math.max(layout().max, 1)) * 4)],
                 }}
-                onFocus={() => setDetail(title())}
-                onMouseEnter={() => setDetail(title())}
-                onClick={() => drill(b, x)}
+                onFocus={() => setDetail(label())}
+                onMouseEnter={() => setDetail(label())}
+                onClick={() => (pattern() ? choose(cell.i) : drill(cell.b, x))}
               />
             );
           }}
         </For>
       </div>
+      <Show when={chosen() != null && pattern()}>
+        <div class="pills">
+          <For
+            each={[...props.calendar.weekly[chosen()!]!.dates.values()]}
+            fallback={<small>No recorded activity in this hour</small>}
+          >
+            {(b) => (
+              <button class="pill" onClick={() => drill(b, x)}>
+                {new Date(b.from).toLocaleString()}
+              </button>
+            )}
+          </For>
+        </div>
+      </Show>
       <div class="between muted">
         <span>{detail() || "Select a cell to inspect sessions"}</span>
         <span class="line">
-          Low{" "}
+          0{" "}
           {palette.map((color) => (
             <span class="dot" style={{ background: color }} />
           ))}{" "}
-          High
+          {metric() === "Active time" ? formatDuration(layout().max) : count(layout().max, true)} · Hatched =
+          missing
         </span>
       </div>
     </section>

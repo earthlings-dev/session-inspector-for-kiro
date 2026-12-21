@@ -10,35 +10,56 @@ This fork pairs a Solid interface with a Rust backend that shares session metada
 
 ## Inspect a session
 
-Open the inspector on the machine where you use Kiro. The sidebar shows projects and sessions that match the global toolbar. Click a project name for its overview, click its arrow to browse sessions and workflow runs, or check several projects to compare them. A project can still have a workflow run even if it has no remaining sessions.
+Open the inspector on the machine where you use Kiro. The sidebar shows projects and sessions that match the global toolbar. Click a project name to open **Workspaces**, click its arrow to browse sessions and workflow runs, or check several projects to compare them. A project can still have a workflow run even if it has no remaining sessions.
 
 1. Choose **Last week** and select two projects. The sidebar can order them by credits or reported tokens for that week. Use **Session order** to sort their conversations independently.
 2. Open **Path rules**, choose **Exclude** and **Directory and descendants**, and enter `/projects/archive`. Review the match count before applying the rule. This excludes `/projects/archive/app` and keeps `/projects/archive-old`. **Starts with** matches both. Multiple include rules admit any matching path, and exclusions win. Disabled rules have no effect.
 3. Use **Views** to save this selection with its rules, sort settings, and dashboard sections. **Reset** clears the current filters. Saved views and project definitions remain available.
 4. In **Search**, enter a phrase such as `"retry budget"`. Choose prompts, replies, or all messages. **Tool calls** scans names and arguments in the selected files on demand. This can take longer on large histories. Archived results have excerpts only.
-5. Click an excerpt to open the conversation. **Raw** shows the source text. **Rendered** formats headings, lists, tables, and code. Use the prompt and error arrows to navigate, expand tool calls to inspect results, and open a linked subagent alongside the conversation. Use **Back** to return to the original view.
+5. Click an excerpt to open the conversation. **Raw** shows the source text. **Rendered** formats headings, lists, tables, and code. Check the message types you want to see. **Tool calls** shows inputs, and **Tool results** lets you inspect output on expansion. Open a subagent inside its parent turn or choose **Side by side**. Use the prompt and error arrows or the colored markers beside the transcript to jump. Use **Back** to return to the original view.
 6. For a workflow step, use the bar above the transcript to move between steps or return to the launching session. The session ID menu copies the ID or a CLI resume command.
+
+### Navigate and find messages
+
+**Workspaces** compares directories in the active selection. Switch to **Combined projects** to compare local groups instead. Click a row name to open the scoped dashboard. With multiple paths selected, the trend chart follows the first six items in table order. For a previous-period comparison, turn on **Compare prior** in Overview and choose a period other than **All time**.
+
+**Sessions** opens the filtered conversation list. **Find in conversation** searches visible content and jumps between matches with `Enter` and `Shift+Enter`. Choose **Include hidden and nested** to inspect hidden blocks and linked child traces temporarily. Clearing Find restores the checked categories. **Errors only** narrows the checked types. **System events** shows recorded permission and context changes. The metadata header can collapse independently of the message toolbar.
+
+| Shortcut | Action |
+| --- | --- |
+| `Ctrl/Cmd+1` through `Ctrl/Cmd+6` | Open Overview, Workspaces, Sessions, Search, Analyze, or Tokens in order. |
+| `Alt+Left` and `Alt+Right` | Move through navigation history, including date and project drill-downs. |
+| `Ctrl/Cmd+K` | Find a destination, project, saved view, or session. |
+| `Ctrl/Cmd+B` | Toggle the sidebar. |
+| `Ctrl/Cmd+F` and `Ctrl/Cmd+Shift+F` | Find locally or switch to full-text Search. |
+| `Ctrl/Cmd+Z` | Undo a project organization change outside text fields in Manage Projects. |
 
 ### Organize projects
 
-Use **Projects** to rename a project, pin it, or combine several recorded paths under one name. Choose **Show filtered-out projects** to manage paths hidden by the current selection. **Detach** returns one path to the list. **Split all** restores all members. **Rename / edit** changes membership, including moving paths from another group. The inspector applies path rules to the original directories before grouping them. New sessions under an existing member path join the group automatically.
+Open **Manage Projects** from the gear or choose **Manage** in the sidebar. Search for a path, check it, and search again to add paths from another result list. The input’s clear button keeps the checked paths. **Clear all** resets both the checks and the management search. **Current scope only** restricts the inventory. Use **Merge** to name a group, **Pin** to move it up, or **View** to navigate to it. **Detach** returns one path to the list. **Split all** restores all members. **Rename / edit** changes membership, including moving paths from another group. The inspector applies path rules to the original directories before grouping them. New sessions under an existing member path join the group automatically.
+
+For example, select only `/projects/api` in the sidebar, then merge that directory with `/projects/web` in Manage Projects. A partial checkbox appears beside the group. The reports still include only `/projects/api`. Check the whole group to include both directories, or expand it to choose individual members. Undoing a merge or split leaves the current selection alone. To clear a selection saved by an earlier version, use **Clear selection** in the sidebar.
 
 The inspector saves project names, memberships, pins, filter settings, saved searches, and saved views in local webview storage. These changes leave Kiro's session files, workspace paths, and resume locations intact. A saved search includes its text. Clear sensitive searches with the adjacent remove button.
 
 ### Read usage and activity
 
-**Overview** shows individual sessions for a single project and a comparison across several projects. Use **Customize** to choose sections. Select a heatmap cell or trend bar to open its sessions. Dates follow the machine's local calendar. A session that spans several days counts once in the period and can appear on several days. Where an event time is unavailable, the inspector uses the session activity date. An open conversation retains its full history for context.
+**Overview** shows individual sessions for a single project and a comparison across several projects. Use **Customize** to choose sections. Select a heatmap cell or trend bar to open its sessions. The calendar keeps weekdays on the vertical axis. Up to seven days use hourly columns, and longer ranges use calendar weeks with date, month, or year labels. **Time of week** combines the same weekday and hour across dates. Select a cell to choose a contributing date. Hatched cells indicate missing measurements. Dates follow the machine's local calendar. A session that spans several days counts once in the period and can appear on several days. Where an event time is unavailable, the inspector uses the session activity date. An open conversation retains its full history for context.
 
 **Tokens** distinguishes input, output, cached input, cache writes, and reasoning when the source exposes those counters. Cache and reasoning details do not increase the total. The coverage line counts sessions with totals. A dash means the data is unavailable. A zero means the source reported zero. Kiro stream estimates appear separately. Credits and context occupancy cannot establish a token count.
 
-The permission display distinguishes automatic approvals, automatic acceptance of file edits, and manual review. A session can show multiple recorded modes. Missing policy evidence displays **Unknown**. Agent names and interaction styles are separate fields.
+**Efficiency** calculates rates from sessions that report both quantities. The review list flags repeated commands, failed tools, frequent compactions, high context use, and unusually expensive or long sessions. High credit rates use the 95th percentile within each model when at least five observations exist. Select a flagged session to investigate.
+
+The permission display distinguishes automatic approvals, automatic acceptance of file edits, and manual review. A session can show multiple recorded modes. A missing policy appears as **Permission mode · Not recorded** in the transcript and **Unknown** in the aggregate breakdown. Agent names and interaction styles are separate fields.
 
 ### Refresh and recover
 
 | Control | What changes |
 | --- | --- |
-| **Live** | Checks local changes while the window is visible and on focus. Click to force a rescan. A transcript follows new messages at the bottom and offers a jump button when you scroll up. |
-| **Settings → Data health** | Shows source availability, the latest check, index counts, and gaps in the selected measurements. |
+| **Live** | Indicates monitoring health. The transcript follows new messages at the bottom and offers a jump button when you scroll up. |
+| **Indexing** or **Indexed** | Open progress, pause or resume the queue, retry failed files, or inspect recent runs. Opening this menu causes no refresh. |
+| **Refresh search index** (circular arrow) | Request an incremental refresh. A running pass handles repeated clicks. |
+| **Gear → Index & Data Health** | Shows source availability, the latest check, index counts, and gaps in the selected measurements. |
 | **Settings → Update search index** | Updates new and changed messages, keeps archived matches, and reruns the current search. |
 | **Settings → Rebuild index** | Clears the index and repopulates it from files still on disk. **Archived matches are lost.** |
 | **Settings → Show non-unified sessions** | Chooses all formats or only Unified sessions in the global toolbar. |
@@ -60,7 +81,7 @@ At launch, the desktop starts an incremental index update in the background. The
 
 ```text
 Kiro files ──▶ Session catalog ─┬─▶ Workspaces and workflow runs ──▶ Sidebar
-                                ├─▶ Changed measurements ──────────▶ Filters ──▶ Overview, Projects, Sessions, Tokens, and Analyze
+                                ├─▶ Changed measurements ──────────▶ Filters ──▶ Overview, Workspaces, Sessions, Tokens, and Analyze
                                 └─▶ Indexer ──▶ SQLite FTS5 ───────▶ Search
 
 Sidebar or search result ──▶ Session files ──▶ Transcript reader ──▶ Session view
@@ -70,23 +91,23 @@ Sidebar or search result ──▶ Session files ──▶ Transcript reader ─
 
 Upstream caches CLI metadata and reads unified traces for usage during discovery. Here, the [catalog](src-tauri/src/backend/sessions/catalog.rs) shares one scan of IDE, legacy CLI, and unified headers across concurrent requests. It indexes sessions by ID and workspace, resolves workflow membership once per scan, and defers usage calculations until a reader needs them. Workflow steps with missing credit totals can still require a trace read.
 
-The desktop [watcher](src-tauri/src/backend/sessions/live.rs) compares file sizes and modification times every 1.5 seconds while the window is visible. It publishes changed measurements alongside the current project tree. The [inspector](src/lib/inspector.ts) merges each revision, refreshes an open transcript when its source changes, and requests incremental indexing. [Shared filters](src/lib/scope.ts) compute membership and period totals before sorting. Search applies the selected IDs and time bounds before pagination. An analyst run freezes its allowed sessions and dates for the seed report and each MCP lookup.
+The desktop [watcher](src-tauri/src/backend/sessions/live.rs) collects native file notifications. The [inspector](src/lib/inspector.ts) batches them over 180 ms and checks the inventory periodically and on focus. If a watch cannot be registered, the fallback interval varies from 1.5 to 8 seconds. Monitoring with both roots available uses a 30-second reconciliation interval. A known CLI append can reuse the header generation and send only changed measurements. Child updates invalidate the corresponding child trace. The backend [queue](src-tauri/src/backend/search/progress.rs) combines pending session IDs and schedules one writer. [Shared filters](src/lib/scope.ts) compute membership and period totals before sorting. Search applies the selected IDs and time bounds before pagination. An analyst run freezes its allowed sessions and dates for the seed report and each MCP lookup.
 
 The catalog expires 30 seconds after a scan finishes. The next request starts a new scan, and manual refresh bypasses the wait. Both paths reuse headers whose file size and modification time match. The [dashboard](src-tauri/src/backend/sessions/dashboard.rs) can also reuse saved IDE execution summaries and usage from fully indexed unified traces after checking the files.
 
-Tauri runs blocking reads off the UI thread. Bulk operations share [up to four workers per process](src-tauri/src/backend/parallel.rs), including nested work. [Local statistics](src-tauri/src/backend/analysis.rs) select sessions by activity first, summarize up to 512 at a time, and combine the results in input order.
+Tauri runs blocking reads off the UI thread. Bulk operations share [up to eight workers per process](src-tauri/src/backend/parallel.rs), including nested work. [Local statistics](src-tauri/src/backend/analysis.rs) select sessions by activity first, summarize up to 512 at a time, and combine the results in input order.
 
 ### What happens when Kiro appends a message
 
 Upstream tracks a byte offset but reads the whole changed trace into memory. This fork's [indexer](src-tauri/src/backend/search/indexer.rs) checks the file identity and samples the first and last blocks of the previously indexed portion of the file. If the [checkpoint](src-tauri/src/backend/search/checkpoint.rs) matches, it seeks to the saved offset and parses new, complete JSONL records. A partial final line waits for its newline. Truncation, a failed checkpoint match, or a changed IDE session file triggers a fresh read of that session.
 
-Workers extract text in batches of up to 128 sessions. One SQLite writer commits each batch, with a savepoint per session so a failed write rolls back its messages, metadata, and offset together. The desktop shows indexing progress, and searches can read committed batches while indexing continues.
+Readers stream completed results through a bounded queue. The writer collects up to 128 results and closes a batch early after 4 MiB of text or a short wait. A single large session can exceed that threshold. The writer commits messages, a row ID lookup, timestamps, metadata, and a cursor together under a per-session savepoint. A resumable migration builds the lookup for existing messages in groups of 8,192 rows. Replacement deletes only the mapped rows for that session, including when a checkpoint format changes. The desktop shows indexing progress, and searches can read committed batches while indexing continues.
 
 ### Opening a long conversation
 
-For CLI and unified sessions, Rust reads events one line at a time. For legacy IDE sessions, it loads the executions the conversation references. The [session view](src/components/SessionView.tsx) receives the full transcript. If you switch sessions while a request is pending, [request tracking](src/lib/useLatestRequest.ts) keeps the old response or error from replacing your new selection.
+For CLI and unified sessions, Rust reads events one line at a time. For legacy IDE sessions, it loads the executions the conversation references. The [reader](src-tauri/src/backend/reader.rs) keeps recent transcript generations in process memory and sends an outline to the [session view](src/components/SessionView.tsx). Visible pages request groups of 20 messages. Large tool outputs load separately when expanded. A live update can reuse the unchanged prefix. Child transcripts load independently on demand. If you switch sessions while a request is pending, [request tracking](src/lib/useLatestRequest.ts) keeps the old response or error from replacing your new selection.
 
-For transcripts longer than 60 messages, Solid renders groups of 20 near the viewport. As you scroll, it replaces distant groups with placeholders that preserve their measured height. Groups with focus, selected text, or expanded actions stay mounted.
+Solid renders message groups near the viewport. As you scroll, it replaces distant groups with placeholders that preserve their measured height. Groups with focus or selected text stay mounted. Expanded actions retain their state when they return to the viewport. In the browser fixture, dispatch a `fixture-append` event on the window to simulate an incoming message. The unread count should grow while the reader stays at the same position.
 
 ## Performance
 
@@ -118,7 +139,7 @@ The test prints microseconds and parsed byte counts for the current build. See [
 
 ## Privacy and local data
 
-Browsing, dashboards, search, and the `stats` command run locally. The app stores its SQLite database in `dev.kiro.sessions-inspector/search/index.sqlite` under your system's application data directory. Search indexes prompt and reply text and skips tool calls and results.
+Browsing, dashboards, search, and the `stats` command run locally. The app stores its SQLite database in `dev.kiro.sessions-inspector/search/index.sqlite` under your system's application data directory. Search indexes prompt and reply text and skips tool calls and results. The same database caches measurement summaries with tool names, durations, outcomes, and counts. The [CLI replay buffer](src-tauri/src/backend/search/indexer/replay.rs) can reuse a validated prefix and share newly parsed text with search. It lives in memory only.
 
 **Deleting a session leaves its indexed text searchable.** After an incremental refresh, an archived result still shows snippets, but you can no longer open its transcript. Use **Settings → Rebuild index** to drop all archived results from the index.
 

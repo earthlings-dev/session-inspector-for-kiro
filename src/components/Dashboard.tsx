@@ -1,6 +1,7 @@
 /** Overview and Tokens share the same filtered rows. Every drill-down preserves original session identities and independent measurement coverage. */
 import { For, Show, createMemo, createSignal, Switch, Match } from "solid-js";
 import { Coins, Layers, CalendarDays, Code, SlidersHorizontal, ArrowLeft } from "@lucide/solid";
+import { Efficiency } from "./Efficiency";
 import { ActivityHeatmap, Trend } from "./ActivityHeatmap";
 import { SortControl } from "./Sidebar";
 import { useInspector } from "../lib/inspector";
@@ -44,9 +45,9 @@ function grouped(rows: Row[], key: Breakdown) {
 }
 function DataNote() {
   const x = useInspector();
-  const stats = () => x.scope().stats;
+  const stats = () => x.report().stats;
   const missing = () => stats().sessions - stats().coverage;
-  const fallback = () => x.scope().rows.filter((r) => r.fallback).length;
+  const fallback = () => x.report().rows.filter((r) => r.fallback).length;
   return (
     <div class="pills muted">
       <span>
@@ -71,7 +72,7 @@ function DataNote() {
 }
 function Indicators(props: { tokens: boolean }) {
   const x = useInspector(),
-    current = () => x.scope(),
+    current = () => x.report(),
     prior = x.previous;
   const list = createMemo(() => {
     const a = current().stats,
@@ -185,7 +186,7 @@ const columns: Record<string, Sort> = {
 };
 export function SessionTable(props: { rows: Row[]; title?: string; limit?: number }) {
   const x = useInspector();
-  const [size, setSize] = createSignal(props.limit ?? 50);
+  const size = () => props.limit ?? x.pageSize();
   const ordered = createMemo(() =>
     props.limit
       ? [...props.rows].sort((a, b) =>
@@ -245,10 +246,17 @@ export function SessionTable(props: { rows: Row[]; title?: string; limit?: numbe
                       {r.title}
                     </button>
                     <small>
-                      {r.archived ? "Archived" : r.agent + " · " + r.model + " · " + r.permission}
+                      {r.archived
+                        ? "Archived"
+                        : "Agent " +
+                          r.agent +
+                          " · Model " +
+                          r.model +
+                          " · Permission " +
+                          (r.permission === "Unknown" ? "Not recorded" : r.permission)}
                     </small>
                     {props.limit && (
-                      <span class="pill">{percent(r.credits, x.scope().stats.credits)} of credits</span>
+                      <span class="pill">{percent(r.credits, x.report().stats.credits)} of credits</span>
                     )}
                   </td>
                   <td title={r.path}>{r.project}</td>
@@ -272,7 +280,7 @@ export function SessionTable(props: { rows: Row[]; title?: string; limit?: numbe
         </table>
       </div>
       <Show when={size() < ordered().length}>
-        <button class="link" onClick={() => setSize((n) => n + 50)}>
+        <button class="link" onClick={() => x.setPageSize((n) => n + 50)}>
           Show more sessions
         </button>
       </Show>
@@ -289,8 +297,8 @@ function BreakdownTable(props: { project?: boolean }) {
   const entries = createMemo(() => {
     const data =
       dimension() === "project"
-        ? x.scope().selected.map((p) => ({ ...inspect(p.rows, p.name), paths: p.paths }))
-        : grouped(x.scope().rows, dimension());
+        ? x.report().selected.map((p) => ({ ...inspect(p.rows, p.name), paths: p.paths }))
+        : grouped(x.report().rows, dimension());
     return data.sort((a, b) => (b.stats[sort()] ?? -1) - (a.stats[sort()] ?? -1));
   });
   function show(entry: ReturnType<typeof inspect>) {
@@ -372,7 +380,7 @@ function BreakdownTable(props: { project?: boolean }) {
                   <td>{count(entry.stats.tokens, true)}</td>
                   <td>{count(entry.stats.median, true)}</td>
                   <td>{count(entry.stats.credits)}</td>
-                  <td>{percent(entry.stats[sort()], x.scope().stats[sort()])}</td>
+                  <td>{percent(entry.stats[sort()], x.report().stats[sort()])}</td>
                   <td>{percent(entry.stats.failures, entry.stats.tools.length)}</td>
                 </tr>
               )}
@@ -394,7 +402,7 @@ function BreakdownTable(props: { project?: boolean }) {
 function Permissions() {
   const x = useInspector();
   const list = createMemo(() =>
-    grouped(x.scope().rows, "permission").sort((a, b) => b.rows.length - a.rows.length),
+    grouped(x.report().rows, "permission").sort((a, b) => b.rows.length - a.rows.length),
   );
   return (
     <section class="card">
@@ -405,7 +413,7 @@ function Permissions() {
             <button
               title={item.name}
               aria-label={item.name}
-              style={{ background: colors[i()], width: percent(item.rows.length, x.scope().rows.length) }}
+              style={{ background: colors[i()], width: percent(item.rows.length, x.report().rows.length) }}
               onClick={() => x.filter({ permission: item.name })}
             />
           )}
@@ -418,7 +426,7 @@ function Permissions() {
               <span class="dot" style={{ background: colors[i()] }} />
               {item.name}
               <small>
-                {percent(item.rows.length, x.scope().rows.length)} · {count(item.rows.length)}
+                {percent(item.rows.length, x.report().rows.length)} · {count(item.rows.length)}
               </small>
             </button>
           )}
@@ -432,7 +440,7 @@ export function Tools() {
   const [expanded, setExpanded] = createSignal(false);
   const groups = createMemo(() => {
     const map = new Map<string, Totals["tools"]>();
-    for (const op of x.scope().stats.tools) {
+    for (const op of x.report().stats.tools) {
       const list = map.get(op.name) ?? [];
       list.push(op);
       map.set(op.name, list);
@@ -456,8 +464,8 @@ export function Tools() {
             x.showSessions();
           }}
         >
-          {count(x.scope().stats.failures)} failures ·{" "}
-          {percent(x.scope().stats.failures, x.scope().stats.tools.length)}
+          {count(x.report().stats.failures)} failures ·{" "}
+          {percent(x.report().stats.failures, x.report().stats.tools.length)}
         </button>
       </div>
       <div class="tableWrap">
@@ -507,10 +515,10 @@ export function Tools() {
         </button>
       )}
       <div class="pills">
-        {[...new Set(x.scope().stats.tools.flatMap((t) => (t.error ? [t.error] : [])))].map((category) => (
+        {[...new Set(x.report().stats.tools.flatMap((t) => (t.error ? [t.error] : [])))].map((category) => (
           <button class="pill" onClick={() => x.setDrill(category)}>
             {category.replaceAll("_", " ")} ·{" "}
-            {x.scope().stats.tools.filter((t) => t.error === category).length}
+            {x.report().stats.tools.filter((t) => t.error === category).length}
           </button>
         ))}
       </div>
@@ -548,8 +556,8 @@ export function Tools() {
 }
 function Context() {
   const x = useInspector(),
-    stats = () => x.scope().stats;
-  const elapsed = createMemo(() => activeTime(x.scope().rows, x.scope().range));
+    stats = () => x.report().stats;
+  const elapsed = createMemo(() => activeTime(x.report().rows, x.report().range));
   const spans = createMemo(() =>
     sum(
       x
@@ -594,7 +602,7 @@ function Context() {
 }
 export function Dashboard() {
   const x = useInspector(),
-    scope = x.scope;
+    scope = x.report;
   const tokens = () => x.view() === "tokens";
   const enabled = (name: string) => x.prefs().panels.includes(name);
   const dates = createMemo(() => calendar(scope().rows, scope().range));
@@ -644,6 +652,7 @@ export function Dashboard() {
           <Indicators tokens={tokens()} />
           <DataNote />
           <Show when={tokens()}>
+            <Efficiency />
             <div class="pills muted">
               Average per measured session · {ratio(summary().tokens, summary().coverage)} · Median ·{" "}
               {count(summary().median)} · Per measured turn · {ratio(summary().tokens, turnCount())} · Cached

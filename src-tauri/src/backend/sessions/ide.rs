@@ -22,6 +22,7 @@ use super::insights::credit;
 use super::insights::timestamp;
 use super::modified_ms;
 use super::paths::Paths;
+use super::retain_command;
 use super::text_field;
 use super::types::Action;
 use super::types::HistoryMsg;
@@ -46,9 +47,23 @@ fn execution_record<T: DeserializeOwned>(path: &Path) -> Option<T> {
 }
 
 /// Verify the id even when the file has the expected hashed name.
-fn read_execution(path: &Path, id: &str) -> Option<Value> {
-  let record: Value = execution_record(path)?;
-  (text_field(&record, "executionId") == Some(id) && record.get("actions").is_some()).then_some(record)
+fn read_execution(path: &Path, id: &str, compact: bool) -> Option<Value> {
+  let mut record: Value = execution_record(path)?;
+  if text_field(&record, "executionId") != Some(id) || record.get("actions").is_none() {
+    return None;
+  }
+  if compact && let Some(actions) = record.get_mut("actions").and_then(Value::as_array_mut) {
+    for action in actions {
+      retain_command(action.get_mut("input"));
+      if text_field(action, "actionState") == Some("Success")
+        && let Some(output) = action.get_mut("output")
+      {
+        *output = Value::Null;
+      }
+    }
+  }
+
+  Some(record)
 }
 
 /// Skip the action contents while building the filename index.
@@ -95,7 +110,7 @@ pub(super) fn execution_files(directory: &Path) -> impl Iterator<Item = PathBuf>
   clippy::single_call_fn,
   reason = "Execution lookup owns the hash lookup and fallback cache for the IDE reader."
 )]
-fn load_executions(paths: &Paths, workspace: &str, ids: &BTreeSet<&str>) -> HashMap<String, Value> {
+fn load_executions(paths: &Paths, workspace: &str, ids: &BTreeSet<&str>, compact: bool) -> HashMap<String, Value> {
   let mut loaded = HashMap::new();
   if ids.is_empty() {
     return loaded;
@@ -115,7 +130,9 @@ fn load_executions(paths: &Paths, workspace: &str, ids: &BTreeSet<&str>) -> Hash
   let keys: Vec<_> = ids.iter().copied().collect();
   let records = parallel::map(&keys, |id| {
     let name = sha256_hex_prefix(id, 32);
-    subdirs.iter().find_map(|entry| read_execution(&entry.0.join(&name), id))
+    subdirs
+      .iter()
+      .find_map(|entry| read_execution(&entry.0.join(&name), id, compact))
   });
   for (id, result) in keys.into_iter().zip(records) {
     if let Some(record) = result {
@@ -148,7 +165,7 @@ fn load_executions(paths: &Paths, workspace: &str, ids: &BTreeSet<&str>) -> Hash
   drop(index);
   loaded.extend(
     parallel::map(&found, |entry| {
-      read_execution(&entry.1, entry.0).map(|record| (entry.0.to_owned(), record))
+      read_execution(&entry.1, entry.0, compact).map(|record| (entry.0.to_owned(), record))
     })
     .into_iter()
     .flatten(),
@@ -223,8 +240,12 @@ pub(super) fn session_model(record: &Value) -> Option<&str> {
 }
 
 /// Extract text and speaker without loading any tool payloads.
-fn history_entry_text(entry: &Value) -> (String, String) {
+fn history_entry_text(entry: &Value, compact: bool) -> (String, String) {
   let message = entry.get("message").unwrap_or(&Value::Null);
+  let role = text_field(message, "role").unwrap_or("unknown").to_owned();
+  if compact {
+    return (role, String::new());
+  }
   let content = text_field(message, "content").map_or_else(
     || {
       entries(message, "content")
@@ -236,7 +257,7 @@ fn history_entry_text(entry: &Value) -> (String, String) {
     },
     str::to_owned,
   );
-  (text_field(message, "role").unwrap_or("unknown").to_owned(), content)
+  (role, content)
 }
 
 /// Model and searchable speaker/text pairs from a single IDE session file.
@@ -254,7 +275,7 @@ pub(in crate::backend) fn get_ide_session_text(paths: &Paths, workspace: &str, i
     entries(&record, "history")
       .iter()
       .map(|entry| {
-        let (role, body) = history_entry_text(entry);
+        let (role, body) = history_entry_text(entry, false);
         (role, body, timestamp(entry))
       })
       .collect(),
@@ -268,16 +289,22 @@ pub(super) fn active_ms(start: i64, emissions: impl Iterator<Item = i64>) -> i64
 
 /// Load the transcript, adding tool calls after each message's text.
 pub(in crate::backend) fn get_ide_session(paths: &Paths, workspace: &str, id: &str) -> Result<SessionDetail, String> {
+  read_session(paths, workspace, id, false)
+}
+
+/// Retain the same turn order for live measurements while omitting display text and successful
+/// results.
+pub(super) fn read_session(paths: &Paths, workspace: &str, id: &str, compact: bool) -> Result<SessionDetail, String> {
   let record = read_ide_session_file(paths, workspace, id)?;
   let workspace_path = text_field(&record, "workspaceDirectory").unwrap_or_default();
   let transcript = entries(&record, "history");
   let ids = transcript.iter().filter_map(|entry| text_field(entry, "executionId")).collect();
-  let executions = load_executions(paths, workspace_path, &ids);
+  let executions = load_executions(paths, workspace_path, &ids, compact);
   let mut history = Vec::new();
   let mut facts = Facts::header(&record, timestamp(&record).unwrap_or_default());
   let mut charged = BTreeSet::new();
   for entry in transcript {
-    let (role, content) = history_entry_text(entry);
+    let (role, content) = history_entry_text(entry, compact);
     let execution = text_field(entry, "executionId");
     let mut message = HistoryMsg {
       at: timestamp(entry),
@@ -391,15 +418,36 @@ mod tests {
     let record = json!({"executionId":"correct","actions":[]});
     let raw = record.to_string();
     fs::write(&file, format!("{raw:<99}"))?;
-    equal(read_execution(&file, "correct"), None)?;
+    equal(read_execution(&file, "correct", false), None)?;
     fs::write(&file, format!("{raw:<100}"))?;
-    equal(read_execution(&file, "wrong"), None)?;
-    equal(read_execution(&file, "correct").as_ref(), Some(&record))?;
-    let loaded = load_executions(&paths, WS_PATH, &BTreeSet::from(["correct"]));
+    equal(read_execution(&file, "wrong", false), None)?;
+    equal(read_execution(&file, "correct", false).as_ref(), Some(&record))?;
+    let loaded = load_executions(&paths, WS_PATH, &BTreeSet::from(["correct"]), false);
     equal(loaded.get("correct"), Some(&record))?;
     let missing = json!({"executionId":"correct"}).to_string();
     fs::write(&file, format!("{missing:<101}"))?;
-    equal(read_execution(&file, "correct"), None)
+    equal(read_execution(&file, "correct", false), None)
+  }
+
+  #[test]
+  fn compact_executions_keep_commands_and_failed_output_only() -> TestResult {
+    let paths = session_paths();
+    fs::create_dir_all(&paths.global_storage)?;
+    let file = paths.global_storage.join("execution");
+    let record = json!({"executionId":"run","actions":[
+      {"actionState":"Success","input":{"command":"ls","path":"private"},"output":"file list"},
+      {"actionState":"Error","input":{"cmd":"cat","path":"missing"},"output":"no file"}
+    ]});
+    fs::write(&file, serde_json::to_vec(&record)?)?;
+    let compact = read_execution(&file, "run", true).ok_or("Missing compact execution")?;
+    equal(
+      compact.get("actions"),
+      Some(&json!([
+        {"actionState":"Success","input":{"command":"ls"},"output":null},
+        {"actionState":"Error","input":{"cmd":"cat"},"output":"no file"}
+      ])),
+    )?;
+    equal(read_execution(&file, "run", false), Some(record))
   }
 
   #[test]
@@ -446,6 +494,9 @@ mod tests {
     )?;
     write_execution(&paths, &sha256_hex_prefix("work", 32), "work", 1.25)?;
     let detail = get_ide_session(&paths, WS_DIR_NAME, "shared")?;
+    let compact = read_session(&paths, WS_DIR_NAME, "shared", true)?;
+    equal(serde_json::to_value(&compact.facts)?, serde_json::to_value(&detail.facts)?)?;
+    equal(compact.history.iter().all(|msg| msg.content.is_empty()), true)?;
     equal(detail.history.iter().map(|msg| msg.at).collect::<Vec<_>>(), [
       Some(700),
       Some(800),

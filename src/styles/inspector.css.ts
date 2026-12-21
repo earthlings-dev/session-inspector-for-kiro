@@ -68,8 +68,8 @@ css(".tabs button,.windowControls button", {
   borderBottom: "2px solid transparent",
 });
 css('.tabs button[aria-current="page"]', { color: tone.text, borderColor: tone.violet });
-css(".actions", { justifyContent: "end", flex: "1 1 10%" });
-css(".live", { fontSize: 12, ...ellipsis });
+css(".actions", { position: "relative", justifyContent: "end", flex: "1 0 auto" });
+css(".live", { fontSize: 12, ...ellipsis, flexShrink: 0 });
 css(".live span", { ...ellipsis });
 css(".windowControls", { borderLeft: line });
 css(".windowControls button", { display: "grid", placeItems: "center", padding: "0 12px" });
@@ -187,7 +187,20 @@ css(".segments button", { height: "100%" });
 css(".dot", { display: "inline-block", width: 9, height: 9, borderRadius: 2 });
 css(".calendar", { display: "grid", gap: 3, width: "100%", rowGap: 4, overflowX: "auto", paddingBottom: 4 });
 css(".calendar small,.chartLabel", { fontSize: 11, color: tone.muted, whiteSpace: "nowrap" });
-css(".calendar button", { borderRadius: 3, minHeight: 14, height: "100%", minWidth: 6 });
+css(".calendar button", { borderRadius: 3, aspectRatio: "1", width: "100%", minWidth: 0 });
+css(".calendar .unmeasured", {
+  backgroundImage:
+    "repeating-linear-gradient(135deg,transparent,transparent 3px,#ffffff38 3px,#ffffff38 4px)",
+});
+css(".dayLabel", {
+  position: "sticky",
+  left: 0,
+  background: tone.panel,
+  display: "flex",
+  alignItems: "center",
+  zIndex: 1,
+});
+css(".calendar", { justifyContent: "start", paddingRight: 24, paddingTop: 3 });
 css(".calendar button:hover,.calendar button:focus-visible", { outline: "1px solid " + tone.text });
 css(".chartBars", {
   display: "flex",
@@ -210,6 +223,9 @@ css(".barPair:hover", { background: tone.surface });
 css(".barPair span", { flex: 1, maxWidth: 48, borderRadius: "3px 3px 0 0" });
 css(".sessionHeader", {
   ...stack,
+  overflowY: "auto",
+  maxHeight: "54%",
+  flexShrink: 0,
   gap: 10,
   padding: "14px 20px",
   background: tone.canvas,
@@ -254,3 +270,135 @@ css(".grid", { "@media": { "(max-width: 1140px)": { gridTemplateColumns: "minmax
 
 css('.inspector [data-current="true"]', { outline: "1px solid " + tone.violet, outlineOffset: 3 });
 css(".inspector .sessionBody h2", { fontSize: 20 });
+
+css(".inspector *", { scrollbarColor: tint(tone.muted, 45) + " transparent", scrollbarWidth: "thin" });
+css(".inspector *::-webkit-scrollbar-thumb", { background: tint(tone.muted, 45) });
+css(".inspector *::-webkit-scrollbar-thumb:hover", { background: tone.muted });
+css(".inspector main>div,.projectList,[data-transcript]", { scrollbarGutter: "stable" });
+css(".scrollThumb", {
+  position: "fixed",
+  width: 12,
+  zIndex: 4,
+  background: tint(tone.muted, 48),
+  backgroundClip: "content-box",
+  border: "3px solid transparent",
+  borderRadius: 12,
+  touchAction: "none",
+  cursor: "grab",
+});
+css(".scrollThumb:hover,.scrollThumb:active", { backgroundColor: tone.muted, borderWidth: 2 });
+css(".scopeSummary", { padding: "5px 16px 7px", borderBottom: line, fontSize: 12 });
+css(".workspacePage", { paddingBottom: 0 });
+css(".comparison", {
+  display: "block",
+  width: "100%",
+  maxHeight: 180,
+  background: "repeating-linear-gradient(0deg,transparent,transparent 35px," + tone.line + " 36px)",
+});
+css('.control[aria-pressed="true"]', { background: tint(tone.primary, 18), borderColor: tone.accent });
+css(".projectPath,.pathText", {
+  fontSize: 11,
+  lineHeight: 1.4,
+  color: tone.muted,
+  overflowWrap: "anywhere",
+  whiteSpace: "normal",
+});
+css("td .pathText", { display: "block", maxWidth: 310 });
+css(".Compact .projectPath", { ...ellipsis, display: "block" });
+css(".Compact .projectRow", { paddingBlock: 2 });
+css(".Detailed .projectRow", { paddingBlock: 11 });
+css(".Detailed .projectPath", { fontSize: 13 });
+css(".projectLink", { display: "grid", gridTemplateColumns: "16px minmax(0,1fr) auto", rowGap: 2 });
+css(".projectPath", { gridArea: "2 / 2 / 3 / 4" });
+css(".projectLink strong", { gridArea: "1 / 2", overflowWrap: "anywhere" });
+css(".projectLink .figure", {
+  gridArea: "1 / 3",
+  fontSize: 11,
+  textAlign: "right",
+  maxWidth: 74,
+  overflowWrap: "anywhere",
+});
+css(".projectLink svg", { gridArea: "1 / 1", alignSelf: "start" });
+css(".projectRow", { position: "relative" });
+css(".pathCopy", {
+  position: "absolute",
+  right: 0,
+  bottom: 0,
+  background: tone.panel,
+  opacity: 0,
+  pointerEvents: "none",
+});
+css(".projectRow:hover .pathCopy,.pathCopy:focus-within", { opacity: 1, pointerEvents: "auto" });
+css(".projectRow>button:last-child", { alignSelf: "flex-start" });
+css(".flyout", {
+  ...surface,
+  position: "absolute",
+  zIndex: 20,
+  top: "calc(100% + 10px)",
+  right: 0,
+  width: "min(400px,85vw)",
+  boxShadow: "0 16px 45px #0009",
+  maxHeight: "75vh",
+  overflowY: "auto",
+  fontSize: 13,
+});
+css(".settingsMenu", { ...stack, padding: 6, width: 230, gap: 2 });
+css(".settingsMenu button", { textAlign: "left", padding: "10px 12px", borderRadius: 6 });
+css(".settingsMenu button:hover", { background: tone.surface });
+css(".indexPanel progress", { accentColor: tone.positive, width: "100%", height: 10 });
+css(".indexPanel", { fontSize: 13 });
+css(".titlebar", { gap: 9 });
+css(".brand", { flex: "1 0 auto" });
+css(".tabs", { overflowX: "auto", minWidth: 0, flexShrink: 1 });
+css(".brand strong", { "@media": { "(max-width:1280px)": { display: "none" } } });
+css(".brand>svg,.actions>.live:first-child span", {
+  "@media": { "(max-width:1030px)": { display: "none" } },
+});
+css(".tabs button", { "@media": { "(max-width:1030px)": { paddingInline: 6, fontSize: 12 } } });
+css(".actions button.live span", { maxWidth: "14vw" });
+
+css(".readerArea", { display: "flex", minHeight: 0, flex: 1 });
+css(".miniMap", { position: "relative", width: 16, marginBlock: 9, background: tint(tone.muted, 6) });
+css(".miniMap button", {
+  position: "absolute",
+  width: 12,
+  height: 3,
+  borderRadius: 3,
+  left: 2,
+  opacity: 0.8,
+});
+css(".miniMap button:hover", { height: 6, opacity: 1 });
+css(".metaValues", { fontSize: 12, columnGap: 16 });
+css(".metaValues>span,.metaValues>button", { ...row, gap: 5, overflowWrap: "anywhere", minWidth: 0 });
+css(".metaValues small", { ...caption, fontSize: 11 });
+css(".metaValues button", { color: tone.mint });
+css(".messageTypes", { fontSize: 12, gap: 14, borderTop: line, paddingTop: 10 });
+css(".findRow", { borderBottom: line, padding: "6px 16px", fontSize: 12 });
+css(".sessionBody .findRow input[type=search]", {
+  width: "min(35%,270px)",
+  padding: "6px 10px",
+  fontSize: 13,
+});
+css(".findRow .line", { gap: 3 });
+css(".sessionHeader.compact", { gap: 5 });
+css(".sessionHeader.compact .metaValues", { fontSize: 12 });
+css(".sessionHeader.compact .quickPresets", { gap: 5 });
+css(".findRow label", { fontSize: 12 });
+css(".sessionBody .threadToggle", { width: "auto", flex: 1, minWidth: 0 });
+css(".nestedAgent", { borderLeft: "2px solid " + tone.violet, paddingLeft: 10, minWidth: 0 });
+css(".childThread", { paddingBlock: 12, paddingLeft: 6 });
+css(".messageSkeleton", { height: 126, ...caption, padding: 18 });
+css(".inspector ::highlight(session-search)", { backgroundColor: tint(tone.warning, 50), color: tone.text });
+css(".sessionHeader .pills", { rowGap: 5 });
+css(".sessionHeader", { gap: 8, padding: "10px 18px" });
+css(".sessionHeader h2", { overflowWrap: "anywhere" });
+css(".sessionHeader .line", { flexWrap: "wrap" });
+css(".sessionHeader .between", { rowGap: 4 });
+css(".inspector .page>.line", { flexWrap: "wrap" });
+css(".sessionBody article header", { flexWrap: "wrap" });
+css(".sessionBody article", { minWidth: 0 });
+css(".inspector .card>.between>.line", { flexWrap: "wrap" });
+css(".inspector .page code", { overflowWrap: "anywhere" });
+
+css(".pageFind", { justifyContent: "end", padding: "6px 16px", borderBottom: line });
+css(".pageFind input", { width: "min(40vw,380px)" });

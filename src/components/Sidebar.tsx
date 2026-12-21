@@ -2,6 +2,8 @@
 import { createMemo, createSignal, For, Show } from "solid-js";
 import { ChevronRight, Folder, Workflow, MoreHorizontal, ArrowDown, ArrowUp, Pin } from "@lucide/solid";
 import type { WorkflowNode, WorkflowRun } from "../App";
+import { ScrollIndicator } from "./ScrollIndicator";
+import { CopyText } from "./Markdown";
 import { WorkflowStatusIcon } from "./WorkflowStatusIcon";
 import { SourceIcon } from "./SourceIcon";
 import { useInspector } from "../lib/inspector";
@@ -115,9 +117,17 @@ function sortValue(row: Project | Row, key: Sort) {
       return stats.duration == null ? "—" : formatDuration(stats.duration);
     case "sessions":
     case "name":
-      return count("stats" in row ? row.stats.sessions : stats.messages, true);
-    default:
-      return count(stats[key], true);
+      return "stats" in row
+        ? count(row.stats.sessions, true) + (row.stats.sessions === 1 ? " session" : " sessions")
+        : count(stats.messages, true) + " msgs";
+    case "credits":
+      return count(stats.credits, true) + " cr";
+    case "tokens":
+      return count(stats.tokens, true) + " tok";
+    case "messages":
+      return count(stats.messages, true) + " msgs";
+    case "failures":
+      return count(stats.failures, true) + " failed";
   }
 }
 export function SortControl(props: { which: "projects" | "sessions" }) {
@@ -153,7 +163,9 @@ function ProjectRow(props: { item: Project; choose: (e: MouseEvent, checkbox: bo
   const [menu, setMenu] = createSignal(false);
   const [limit, setLimit] = createSignal(100);
   const open = () => x.expanded().has(p().key);
-  const checked = () => p().paths.some((path) => x.filters().paths.includes(path));
+  const selection = createMemo(() => p().paths.filter((path) => x.filters().paths.includes(path)));
+  const checked = () => selection().length === p().paths.length,
+    partial = () => selection().length > 0 && !checked();
   const pinned = () => p().paths.some((path) => x.prefs().pins.includes(path));
   const alias = () => x.groups().find((g) => g.paths.some((path) => p().paths.includes(path)));
   const toggle = () => {
@@ -172,7 +184,7 @@ function ProjectRow(props: { item: Project; choose: (e: MouseEvent, checkbox: bo
         setMenu(true);
       }}
     >
-      <div class={"projectRow" + (checked() ? " checked" : "")}>
+      <div class={"projectRow" + (checked() || partial() ? " checked" : "")}>
         <button
           class="icon"
           aria-expanded={open() ? "true" : "false"}
@@ -184,21 +196,42 @@ function ProjectRow(props: { item: Project; choose: (e: MouseEvent, checkbox: bo
         <input
           aria-label={"Select " + p().name}
           type="checkbox"
+          prop:indeterminate={partial()}
+          aria-checked={partial() ? "mixed" : checked() ? "true" : "false"}
           checked={checked()}
           onClick={(e) => props.choose(e, true)}
         />
         <button class="line projectLink" title={p().paths.join("\n")} onClick={(e) => props.choose(e, false)}>
           {pinned() ? <Pin size={14} /> : <Folder size={15} />}
-          <span class={s.label}>{p().name}</span>
+          <strong>{p().name}</strong>
+          <small class="projectPath">
+            {p().paths.length === 1
+              ? p().paths[0]
+              : p().paths.length +
+                " directories" +
+                (selection().length ? " · " + selection().length + " selected" : "")}
+          </small>
           <span class="figure">{sortValue(p(), x.prefs().projects.by)}</span>
         </button>
+        <Show when={p().paths.length === 1}>
+          <span class="pathCopy">
+            <CopyText text={p().paths[0]!} label="Copy path" />
+          </span>
+        </Show>
         <button class="icon" aria-label={"Organize " + p().name} onClick={() => setMenu(!menu())}>
           <MoreHorizontal size={14} />
         </button>
       </div>
       <Show when={menu()}>
         <div class="stack menu">
-          <span class="muted">{p().paths.join(" · ")}</span>
+          <For each={p().paths}>
+            {(path) => (
+              <div class="line muted pathText">
+                {path}
+                <CopyText text={path} label="Copy path" />
+              </div>
+            )}
+          </For>
           <button
             class="control"
             onClick={() => {
@@ -247,6 +280,29 @@ function ProjectRow(props: { item: Project; choose: (e: MouseEvent, checkbox: bo
       </Show>
       <Show when={open()}>
         <div class={s.tree}>
+          <Show when={p().paths.length > 1}>
+            <For each={p().paths}>
+              {(path) => (
+                <div class="line pathText">
+                  <label class="line muted">
+                    <input
+                      type="checkbox"
+                      checked={x.filters().paths.includes(path)}
+                      onChange={(e) =>
+                        x.selectPaths(
+                          e.currentTarget.checked
+                            ? [...x.filters().paths, path]
+                            : x.filters().paths.filter((v) => v !== path),
+                        )
+                      }
+                    />
+                    {path}
+                  </label>
+                  <CopyText text={path} label="Copy path" />
+                </div>
+              )}
+            </For>
+          </Show>
           <For each={p().workflows}>
             {(entry) => (
               <WorkflowRow
@@ -288,14 +344,22 @@ function ProjectRow(props: { item: Project; choose: (e: MouseEvent, checkbox: bo
 }
 export function Sidebar() {
   const x = useInspector();
+  const [limit, setLimit] = createSignal(150);
   let anchor: string | undefined;
-  const visible = createMemo(() =>
+  const [frozen, freeze] = createSignal<Map<string, number> | null>(null);
+  const filtered = createMemo(() =>
     x
       .scope()
       .projects.filter((p) =>
         [p.name, ...p.paths].some((v) => v.toLowerCase().includes(x.projectQuery().trim().toLowerCase())),
       ),
   );
+  const visible = createMemo(() => {
+    const order = frozen();
+    return order
+      ? [...filtered()].sort((a, b) => (order.get(a.key) ?? Infinity) - (order.get(b.key) ?? Infinity))
+      : filtered();
+  });
   function choose(event: MouseEvent, p: Project, checkbox: boolean) {
     const selected = x.filters().paths;
     if (event.shiftKey && anchor) {
@@ -314,7 +378,7 @@ export function Sidebar() {
     anchor = p.key;
     if (checkbox || event.ctrlKey || event.metaKey)
       x.selectPaths(
-        p.paths.some((path) => selected.includes(path))
+        p.paths.every((path) => selected.includes(path))
           ? selected.filter((path) => !p.paths.includes(path))
           : [...selected, ...p.paths],
       );
@@ -339,8 +403,12 @@ export function Sidebar() {
           onInput={(e) => x.setProjectQuery(e.currentTarget.value)}
         />
         <div class="between muted">
-          <button class="link" onClick={() => x.selectPaths(visible().flatMap((p) => p.paths))}>
-            Select {visible().length} visible
+          <button
+            class="link"
+            disabled={!visible().length}
+            onClick={() => x.selectPaths(visible().flatMap((p) => p.paths))}
+          >
+            Select {visible().length} matching
           </button>
           <Show when={x.filters().paths.length}>
             <button class="quiet" onClick={() => x.selectPaths([])}>
@@ -352,8 +420,8 @@ export function Sidebar() {
           <span>
             {x.filters().paths.length
               ? x.scope().selected.length + " selected"
-              : x.scope().projects.length + " projects"}{" "}
-            · {count(x.scope().rows.length)} sessions
+              : x.scope().projects.length + (x.scope().projects.length === 1 ? " project" : " projects")}{" "}
+            · {count(x.scope().rows.length)} {x.scope().rows.length === 1 ? "session" : "sessions"}
           </span>
           <button class="control" onClick={() => x.navigate("projects")}>
             Manage
@@ -364,14 +432,29 @@ export function Sidebar() {
           <SortControl which="sessions" />
         </div>
       </header>
-      <div class={s.list}>
+      <div
+        class={s.list + " projectList " + x.prefs().density}
+        onScroll={(event) => {
+          const list = event.currentTarget;
+          if (limit() < visible().length && list.scrollHeight - list.scrollTop - list.clientHeight < 500)
+            setLimit((n) => n + 150);
+        }}
+        onPointerEnter={() => freeze(new Map(visible().map((p, i) => [p.key, i])))}
+        onPointerLeave={() => freeze(null)}
+      >
+        <ScrollIndicator />
         <For
-          each={visible()}
+          each={visible().slice(0, limit())}
           keyed={(p) => p.key}
           fallback={<div class={ui.empty}>{x.pending() ? "Loading sessions…" : "No projects match."}</div>}
         >
           {(p) => <ProjectRow item={p()} choose={(e, box) => choose(e, p(), box)} />}
         </For>
+        <Show when={limit() < visible().length}>
+          <button class="link" onClick={() => setLimit((n) => n + 150)}>
+            Show more projects
+          </button>
+        </Show>
       </div>
       <div
         role="separator"

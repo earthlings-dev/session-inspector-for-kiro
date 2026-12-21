@@ -3,6 +3,7 @@
 pub(super) mod checkpoint;
 pub(super) mod db;
 pub(super) mod indexer;
+pub(super) mod progress;
 pub(super) mod query;
 
 use serde::Serialize;

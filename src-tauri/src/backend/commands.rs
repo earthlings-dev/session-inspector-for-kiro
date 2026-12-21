@@ -1,7 +1,10 @@
 //! Tauri commands exposed to the desktop views.
 
 use std::io;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 
+use parking_lot::Mutex;
 use serde_json::Value;
 use serde_json::json;
 
@@ -17,7 +20,9 @@ use crate::backend::search::SearchHit;
 use crate::backend::search::SearchResults;
 use crate::backend::search::Snippet;
 use crate::backend::search::db;
+#[cfg(test)]
 use crate::backend::search::indexer;
+use crate::backend::search::progress;
 use crate::backend::search::query;
 use crate::backend::sessions::catalog;
 use crate::backend::sessions::cli::CliSessionMeta;
@@ -38,8 +43,23 @@ use crate::backend::sessions::types::Workspace;
   reason = "Tauri supplies the inspect_changes arguments through its generated handler."
 )]
 #[tauri::command]
-pub(super) async fn inspect_changes(revision: u64, force: bool) -> Result<Option<live::Revision>, String> {
-  blocking(move || live::WATCH.lock().poll(&paths::resolve(), revision, force)).await
+pub(super) async fn inspect_changes(
+  app: tauri::AppHandle,
+  revision: u64,
+  force: bool,
+  notifications: Option<bool>,
+  priority: Option<Vec<String>>,
+) -> Result<Option<live::Revision>, String> {
+  blocking(move || {
+    live::WATCH.lock().desktop(
+      &app,
+      revision,
+      force,
+      notifications.unwrap_or_default(),
+      priority.unwrap_or_default(),
+    )
+  })
+  .await
 }
 
 /// Native operations available to the titlebar.
@@ -233,8 +253,54 @@ pub(super) async fn run_analysis(
   blocking(move || orchestrator::run(win, voice.as_deref(), cli_path.as_deref())).await
 }
 
-/// Session IDs and an inclusive start and exclusive end in milliseconds.
-pub(super) type SearchScope = (Vec<String>, [i64; 2]);
+/// A caller may send IDs directly or reuse the selection registered for this view.
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+pub(super) enum SearchScope {
+  /// Original search request with IDs and half-open time bounds.
+  Direct(Vec<String>, [i64; 2]),
+  /// Opaque handle returned by the scope registration command.
+  Cached(u64),
+}
+
+/// Reject stale handles after a filter change.
+type Registered = (u64, String, [i64; 2]);
+/// Keep one bounded registration for the desktop search view.
+static SCOPE: Mutex<Option<Registered>> = Mutex::new(None);
+/// A new view can retire a query while SQLite is computing rank.
+static SEARCH: Mutex<Option<rusqlite::InterruptHandle>> = Mutex::new(None);
+/// Cancel file scans between independent reads.
+static EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// Store the serialized selection once per filter change.
+#[allow(
+  clippy::single_call_fn,
+  reason = "Tauri registers this command for repeated search scope changes."
+)]
+#[tauri::command]
+pub(super) fn register_search_scope(ids: Vec<String>, bounds: [i64; 2]) -> Result<u64, String> {
+  let encoded = serde_json::to_string(&ids).map_err(|error| error.to_string())?;
+  drop(ids);
+  let mut cached = SCOPE.lock();
+  let key = cached.as_ref().map_or(1, |record| record.0.saturating_add(1));
+  *cached = Some((key, encoded, bounds));
+  drop(cached);
+  Ok(key)
+}
+
+/// Abandon stale work when the term, role, selection, or page changes.
+#[allow(
+  clippy::single_call_fn,
+  reason = "The search view invokes cancellation independently of the next request."
+)]
+#[tauri::command]
+pub(super) fn cancel_search() {
+  let _previous = EPOCH.fetch_add(1, Ordering::Relaxed);
+  let previous = SEARCH.lock().take();
+  if let Some(handle) = previous {
+    handle.interrupt();
+  }
+}
 
 /// Free-text search across indexed sessions. Results are grouped per session
 /// with highlighted snippets and ranked by BM25. Sessions deleted from disk
@@ -253,31 +319,55 @@ pub(super) async fn search_sessions(
   limit: Option<u32>,
   offset: Option<u32>,
 ) -> Result<SearchResults, String> {
+  let epoch = EPOCH.load(Ordering::Relaxed);
   blocking(move || {
+    let (ids, interval) = match scope {
+      None => (None, None),
+      Some(SearchScope::Direct(ids, bounds)) => (Some(serde_json::to_string(&ids).map_err(|error| error.to_string())?), Some(bounds)),
+      Some(SearchScope::Cached(key)) => {
+        let record = SCOPE
+          .lock()
+          .clone()
+          .filter(|record| record.0 == key)
+          .ok_or("The search scope changed")?;
+        (Some(record.1), Some(record.2))
+      }
+    };
     let filters = SearchFilters {
-      interval: scope.as_ref().map(|pair| pair.1),
-      ids: scope
-        .map(|pair| serde_json::to_string(&pair.0))
-        .transpose()
-        .map_err(|error| error.to_string())?,
+      interval,
+      ids,
       role,
       source,
       workspace_path,
     };
-    query::search(&db::open()?, &query, &filters, limit.unwrap_or(50), offset.unwrap_or(0))
+    let conn = db::open()?;
+    let mut handle = SEARCH.lock();
+    if epoch != EPOCH.load(Ordering::Relaxed) {
+      return Ok(SearchResults::default());
+    }
+    *handle = Some(conn.get_interrupt_handle());
+    drop(handle);
+    query::search(&conn, &query, &filters, limit.unwrap_or(50), offset.unwrap_or(0))
   })
   .await
 }
 
 /// Incrementally bring the search index up to date, or fully rebuild it when
-/// `full` is true. Returns the resulting index statistics.
+/// `full` is true. The queue publishes progress and committed statistics.
 #[allow(
   clippy::single_call_fn,
   reason = "The reindex_sessions IPC endpoint runs indexing off the UI thread."
 )]
 #[tauri::command]
-pub(super) async fn reindex_sessions(app: tauri::AppHandle, full: Option<bool>) -> Result<IndexStats, String> {
-  blocking(move || indexer::refresh_desktop(&app, full.unwrap_or_default(), true)).await
+pub(super) fn reindex_sessions(app: tauri::AppHandle, full: Option<bool>, retry: Option<bool>, priority: Option<Vec<String>>) {
+  let request = if full.unwrap_or_default() {
+    progress::Request::Rebuild
+  } else if retry.unwrap_or_default() {
+    progress::Request::Retry
+  } else {
+    progress::Request::Refresh
+  };
+  progress::enqueue(app, request, priority.unwrap_or_default());
 }
 
 /// Current search index statistics (session/message counts, last-indexed time).
@@ -333,6 +423,7 @@ fn tool_matches(session: &SessionDetail, selection: &Selection, fallback: i64, t
 )]
 #[tauri::command]
 pub(super) async fn search_tools(query: String, selection: Selection, limit: usize, offset: usize) -> Result<SearchResults, String> {
+  let epoch = EPOCH.load(Ordering::Relaxed);
   blocking(move || {
     let paths = paths::resolve();
     let term = query.trim().to_lowercase();
@@ -340,9 +431,12 @@ pub(super) async fn search_tools(query: String, selection: Selection, limit: usi
       return Ok(SearchResults::default());
     }
     let pairs: Vec<_> = selection.sessions.iter().collect();
+    let snapshot = catalog::get(&paths);
     let matches = map(&pairs, |pair| {
+      if epoch != EPOCH.load(Ordering::Relaxed) {
+        return None;
+      }
       let (id, workspace) = *pair;
-      let snapshot = catalog::get(&paths);
       let session = live::detail(&paths, &snapshot, workspace, id).ok()?;
       let fallback = snapshot.find(id).map_or(session.facts.created, CliSessionMeta::activity);
       let (snippets, count) = tool_matches(&session, &selection, fallback, &term)?;
@@ -550,6 +644,25 @@ mod tests {
   }
 
   #[test]
+  fn cancellation_interrupts_an_active_cursor_and_retires_pending_scans() -> TestResult {
+    in_test_home(|_| {
+      let conn = rusqlite::Connection::open_in_memory()?;
+      let mut statement = conn.prepare("SELECT 1 UNION ALL SELECT 2")?;
+      let mut rows = statement.query([])?;
+      equal(rows.next()?.ok_or("Missing first row")?.get::<_, i64>(0)?, 1)?;
+      *SEARCH.lock() = Some(conn.get_interrupt_handle());
+      let previous = EPOCH.load(Ordering::Relaxed);
+      cancel_search();
+      equal(EPOCH.load(Ordering::Relaxed), previous.saturating_add(1))?;
+      equal(SEARCH.lock().is_none(), true)?;
+      equal(
+        rows.next().err().and_then(|error| error.sqlite_error_code()),
+        Some(rusqlite::ErrorCode::OperationInterrupted),
+      )
+    })
+  }
+
+  #[test]
   fn search_commands_report_the_indexed_transcript_across_connections() -> TestResult {
     in_test_home(|_| {
       let locations = paths::resolve();
@@ -580,7 +693,26 @@ mod tests {
       };
       equal(hit.session_id.as_str(), "sess_search")?;
       equal(hit.workspace_id.as_str(), "unified:L3Byb2o")?;
-      equal(hit.source.as_str(), "unified")
+      equal(hit.source.as_str(), "unified")?;
+      let search = |key| {
+        block_on(search_sessions(
+          "needle".into(),
+          Some(SearchScope::Cached(key)),
+          None,
+          None,
+          None,
+          None,
+          None,
+        ))
+      };
+      let dates = [i64::MIN, i64::MAX];
+      let included = register_search_scope(vec![hit.session_id.clone()], dates)?;
+      equal(search(included)?.total, 1)?;
+      let excluded = register_search_scope(vec!["another".into()], dates)?;
+      equal(search(excluded)?.total, 0)?;
+      equal(search(included).err().as_deref(), Some("The search scope changed"))?;
+      let expired = register_search_scope(vec![hit.session_id.clone()], [i64::MIN, hit.date])?;
+      equal(search(expired)?.total, 0)
     })
   }
 }

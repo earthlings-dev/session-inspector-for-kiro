@@ -1,5 +1,7 @@
 //! Index complete CLI records incrementally and refresh IDE sessions when the file changes.
 
+pub(in crate::backend) mod replay;
+use std::cmp::Reverse;
 use std::collections::HashSet;
 use std::fs;
 use std::io;
@@ -9,8 +11,15 @@ use std::io::Read as _;
 use std::io::Seek as _;
 use std::io::SeekFrom;
 use std::path::PathBuf;
+use std::sync::mpsc::Receiver;
+use std::sync::mpsc::RecvTimeoutError;
+use std::sync::mpsc::sync_channel;
+use std::thread;
+use std::time::Duration;
+use std::time::Instant;
 
 use chrono::Utc;
+#[cfg(test)]
 use parking_lot::Mutex;
 use rusqlite::Connection;
 use rusqlite::OptionalExtension as _;
@@ -21,19 +30,28 @@ use super::IndexStats;
 use super::checkpoint;
 use super::checkpoint::Checkpoint;
 use super::db;
+use super::progress;
+use super::progress::Run;
+use super::progress::Work;
+use super::progress::millis;
 use super::query;
 use crate::backend::parallel;
 use crate::backend::sessions::catalog;
+use crate::backend::sessions::cli::CliSessionMeta;
 use crate::backend::sessions::cli::Usage;
 use crate::backend::sessions::cli::trace;
 use crate::backend::sessions::entries;
 use crate::backend::sessions::ide::get_ide_session_text;
 use crate::backend::sessions::insights::timestamp;
 use crate::backend::sessions::modified_ms;
+#[cfg(test)]
 use crate::backend::sessions::paths;
 use crate::backend::sessions::paths::Paths;
 use crate::backend::sessions::text_field;
 use crate::backend::sessions::types::Source;
+
+/// The FTS table stores session IDs as unindexed metadata. Resolve them through the primary key.
+const REMOVE_TEXT: &str = "DELETE FROM messages_fts WHERE rowid IN (SELECT fts_id FROM message_rows WHERE session_id=?1)";
 
 /// Limit the indexed prefix to this many UTF-8 bytes.
 const MAX_MSG_BYTES: usize = 100_000;
@@ -72,27 +90,34 @@ struct Descriptor {
   reason = "Session discovery selects a primary file for each supported storage format."
 )]
 fn enumerate(paths: &Paths, snapshot: &catalog::Catalog) -> impl Iterator<Item = Descriptor> {
-  let cli = snapshot.cli.iter().filter_map(|metadata| {
-    let source = Source::for_cli_version(metadata.version);
-    let primary_file = if source == Source::Unified {
-      metadata.v3_dir.as_ref()?.join("messages.jsonl")
-    } else {
-      paths.cli_sessions_dir.join(format!("{}.jsonl", metadata.session_id))
-    };
-    Some(Descriptor {
-      date: metadata.activity(),
-      session_id: metadata.session_id.clone(),
-      source,
-      workspace_id: catalog::workspace_key(source, &metadata.cwd),
-      workspace_path: metadata.cwd.clone(),
-      title: metadata.title.clone(),
-      model: metadata.model.clone(),
-      updated_at: metadata.updated_at,
-      total_cost: metadata.usage.get().map_or(0.0, |usage| usage.total_cost),
-      primary_file,
-    })
-  });
-  let ide = snapshot.ide.iter().flat_map(|workspace| {
+  let cli = snapshot.cli.iter().filter_map(|metadata| cli_descriptor(paths, metadata));
+  cli.chain(ide_descriptors(paths, snapshot))
+}
+
+/// Construct one descriptor without listing unrelated sessions.
+fn cli_descriptor(paths: &Paths, metadata: &CliSessionMeta) -> Option<Descriptor> {
+  let source = Source::for_cli_version(metadata.version);
+  let primary_file = if source == Source::Unified {
+    metadata.v3_dir.as_ref()?.join("messages.jsonl")
+  } else {
+    paths.cli_sessions_dir.join(format!("{}.jsonl", metadata.session_id))
+  };
+  Some(Descriptor {
+    date: metadata.activity(),
+    session_id: metadata.session_id.clone(),
+    source,
+    workspace_id: catalog::workspace_key(source, &metadata.cwd),
+    workspace_path: metadata.cwd.clone(),
+    title: metadata.title.clone(),
+    model: metadata.model.clone(),
+    updated_at: metadata.updated_at,
+    total_cost: metadata.usage.get().map_or(0.0, |usage| usage.total_cost),
+    primary_file,
+  })
+}
+/// IDE sessions use one JSON file per conversation.
+fn ide_descriptors(paths: &Paths, snapshot: &catalog::Catalog) -> impl Iterator<Item = Descriptor> {
+  snapshot.ide.iter().flat_map(|workspace| {
     let directory = paths
       .sessions_dir
       .join(workspace.id.strip_prefix("ide:").unwrap_or(&workspace.id));
@@ -112,8 +137,7 @@ fn enumerate(paths: &Paths, snapshot: &catalog::Catalog) -> impl Iterator<Item =
         updated_at:     session.date,
         total_cost:     0.0,
       })
-  });
-  cli.chain(ide)
+  })
 }
 
 /// A searchable speaker and text pair. Tool inputs and outputs stay out of the index.
@@ -296,9 +320,10 @@ impl Update {
         conn.execute("DELETE FROM message_times WHERE session_id=?1", [&session.session_id]),
         "delete timestamps",
       )?;
+      write_result(conn.execute(REMOVE_TEXT, [&session.session_id]), "delete messages")?;
       write_result(
-        conn.execute("DELETE FROM messages_fts WHERE session_id = ?1", [&session.session_id]),
-        "delete messages",
+        conn.execute("DELETE FROM message_rows WHERE session_id=?1", [&session.session_id]),
+        "delete message lookup",
       )?;
     }
     if !self.messages.is_empty() {
@@ -317,6 +342,9 @@ impl Update {
     let mut stamp = conn
       .prepare_cached("INSERT INTO message_times(session_id,msg_index,recorded_at) VALUES (?1,?2,?3)")
       .map_err(|error| error.to_string())?;
+    let mut lookup = conn
+      .prepare_cached("INSERT INTO message_rows VALUES (?1,?2,?3)")
+      .map_err(|error| error.to_string())?;
     let mut insert = conn
       .prepare_cached("INSERT INTO messages_fts (session_id, role, msg_index, content) VALUES (?1, ?2, ?3, ?4)")
       .map_err(|error| format!("prepare insert: {error}"))?;
@@ -327,6 +355,10 @@ impl Update {
       write_result(
         insert.execute(params![session.session_id, message.role, index, message.text]),
         "insert message",
+      )?;
+      write_result(
+        lookup.execute(params![session.session_id, index, conn.last_insert_rowid()]),
+        "insert message lookup",
       )?;
     }
     Ok(())
@@ -339,6 +371,16 @@ impl Update {
   reason = "Complete-line parsing determines both the searchable rows and the resume offset."
 )]
 fn extract_jsonl(mut input: impl BufRead, source: Source, usage: &mut Usage) -> io::Result<(Vec<MsgRow>, u64)> {
+  parse_lines(&mut input, source, usage, drop)
+}
+
+/// Feed complete records to the search and measurement projections in a single pass.
+fn parse_lines(
+  mut input: impl BufRead,
+  source: Source,
+  usage: &mut Usage,
+  mut observe: impl FnMut(Option<Value>),
+) -> io::Result<(Vec<MsgRow>, u64)> {
   let mut line = Vec::new();
   let mut consumed = 0_u64;
   let mut messages = Vec::new();
@@ -352,6 +394,7 @@ fn extract_jsonl(mut input: impl BufRead, source: Source, usage: &mut Usage) -> 
       .checked_add(u64::try_from(length).map_err(|_error| io::ErrorKind::InvalidData)?)
       .ok_or(io::ErrorKind::InvalidData)?;
     let Ok(record) = serde_json::from_str::<Value>(&String::from_utf8_lossy(body)) else {
+      observe(None);
       continue;
     };
     if source == Source::Unified
@@ -363,6 +406,7 @@ fn extract_jsonl(mut input: impl BufRead, source: Source, usage: &mut Usage) -> 
       message.at = timestamp(&record);
       messages.push(message);
     }
+    observe(Some(record));
   }
   Ok((messages, consumed))
 }
@@ -400,7 +444,10 @@ fn read_trace(session: &Descriptor, metadata: &fs::Metadata, prior: Option<&Stat
     return Err("could not resume at saved offset".into());
   }
   let reader = BufReader::new((&mut file).take(metadata.len().saturating_sub(offset)));
-  let (rows, consumed) = extract_jsonl(reader, session.source, &mut usage).map_err(|error| error.to_string())?;
+  let (rows, consumed) = match replay::take(&session.primary_file, metadata, offset, &mut usage) {
+    Some(found) => found,
+    None => extract_jsonl(reader, session.source, &mut usage).map_err(|error| error.to_string())?,
+  };
   #[cfg(all(test, unix))]
   TRACE_READS.lock().push(consumed);
   let end = offset.checked_add(consumed).ok_or("index offset overflow")?;
@@ -502,124 +549,305 @@ fn mark_archived(conn: &Connection, seen: &HashSet<String>) -> Result<(), String
   changes.commit().map_err(|error| error.to_string())
 }
 
-/// Keep overlapping startup, refresh, and rebuild requests in order.
+/// Limit both queued results and the size of each writer transaction.
+const BATCH_SIZE: usize = 128;
+/// Flush large payloads before accepting additional messages.
+const MAX_BATCH_BYTES: usize = 4 * 1024 * 1024;
+
+/// Serialize test refreshes that share a database.
+#[cfg(test)]
 static INDEX_LOCK: Mutex<()> = Mutex::new(());
 
-/// Bound outstanding message vectors and the duration of each write transaction.
-const BATCH_SIZE: usize = 128;
-
-/// Read the current state on the writer connection, then extract without holding a transaction.
+/// Publish the header, timestamps, lookup, messages, and cursor together.
 #[allow(
   clippy::single_call_fn,
-  reason = "Each batch joins readers before opening its bounded write transaction."
+  reason = "The savepoint isolates a failed session from the other sessions in the transaction."
 )]
-fn index_batch(conn: &Connection, paths: &Paths, batch: &[Descriptor], force: bool) -> Result<(), String> {
-  let pending: Vec<_> = batch
-    .iter()
-    .map(|session| {
-      let previous = if force {
-        Ok(None)
-      } else {
-        State::load(conn, &session.session_id)
-      };
-      previous.map(|state| (session, state))
-    })
-    .collect();
-  let extracted = parallel::map(&pending, |job| {
-    let &(session, ref previous) = job.as_ref().map_err(Clone::clone)?;
-    let Ok(metadata) = fs::metadata(&session.primary_file) else {
-      return Ok(None);
-    };
-    extract(paths, session, &metadata, previous.as_ref())
-  });
-  if extracted.iter().all(|result| matches!(result, Ok(None))) {
-    return Ok(());
+fn write_update(tx: &mut rusqlite::Transaction<'_>, session: &Descriptor, update: &Update) -> Result<(), String> {
+  let savepoint = tx.savepoint().map_err(|error| error.to_string())?;
+  if let Err(error) = update.write(&savepoint, session) {
+    savepoint
+      .finish()
+      .map_err(|reason| format!("{error}, rollback failed. {reason}"))?;
+    return Err(error);
   }
-  let mut transaction = conn.unchecked_transaction().map_err(|error| error.to_string())?;
-  for (session, result) in batch.iter().zip(extracted) {
-    match result {
-      Ok(Some(update)) => {
-        let savepoint = transaction.savepoint().map_err(|error| error.to_string())?;
-        if let Err(error) = update.write(&savepoint, session) {
-          savepoint
-            .finish()
-            .map_err(|rollback| format!("{error}, rollback failed: {rollback}"))?;
-          log::warn!("Could not index session: {error}");
-        } else {
-          savepoint.commit().map_err(|error| error.to_string())?;
+  savepoint.commit().map_err(|error| error.to_string())
+}
+
+/// A completed extraction stays with its old cursor until the transaction commits.
+struct Ready<'a> {
+  /// Session that owns these messages.
+  session:  &'a Descriptor,
+  /// Distinguish updates from first visits.
+  previous: Option<i64>,
+  /// Unchanged files have no pending writes.
+  result:   Result<Option<Update>, String>,
+  /// Time spent reading the file.
+  elapsed:  Duration,
+  /// Worker that parsed this session.
+  reader:   thread::ThreadId,
+}
+
+/// Stream completed reads through a bounded channel to limit memory use.
+#[allow(
+  clippy::single_call_fn,
+  reason = "The thread scope owns reader lifetimes independently of archive reconciliation."
+)]
+fn pipeline(conn: &Connection, paths: &Paths, batch: &[Descriptor], run: &mut Run<'_>) -> Result<(), String> {
+  let pending = batch
+    .iter()
+    .map(|session| State::load(conn, &session.session_id).map(|state| (session, state)))
+    .collect::<Result<Vec<_>, _>>()?;
+  run.publish("Reading files", true);
+  thread::scope(|scope| {
+    let (send, receive) = sync_channel(4);
+    let jobs = &pending;
+    let _producer = scope.spawn(move || {
+      parallel::background(jobs, progress::wait, |&(session, ref previous)| {
+        let start = Instant::now();
+        let result = fs::metadata(&session.primary_file)
+          .map_err(|error| error.to_string())
+          .and_then(|md| extract(paths, session, &md, previous.as_ref()));
+        let _sent = send.send(Ready {
+          session,
+          previous: previous.as_ref().map(|state| state.byte_offset),
+          result,
+          elapsed: start.elapsed(),
+          reader: thread::current().id(),
+        });
+      });
+    });
+    consume(conn, &receive, run)
+  })
+}
+
+/// Drain complete sessions without holding SQLite locks while waiting for readers.
+#[allow(
+  clippy::single_call_fn,
+  reason = "The receiver owns the wait loop and tracks worker activity across transactions."
+)]
+fn consume(conn: &Connection, receive: &Receiver<Ready<'_>>, run: &mut Run<'_>) -> Result<(), String> {
+  let mut readers = HashSet::new();
+  let mut ended = false;
+  while !ended {
+    let start = Instant::now();
+    let completed = receive_batch(receive, &mut ended, || start.elapsed());
+    run.state.wait_ms = run.state.wait_ms.saturating_add(millis(start.elapsed()));
+    if completed.is_empty() {
+      run.publish("Reading files", false);
+      continue;
+    }
+    commit_batch(conn, completed, run, &mut readers)?;
+  }
+  Ok(())
+}
+
+/// Stop collecting after the latency or payload limit, whichever comes first.
+#[allow(
+  clippy::single_call_fn,
+  reason = "The receiver enforces both memory and latency limits before opening a transaction."
+)]
+fn receive_batch<'a>(receive: &Receiver<Ready<'a>>, ended: &mut bool, elapsed: impl Fn() -> Duration) -> Vec<Ready<'a>> {
+  let mut completed = Vec::with_capacity(BATCH_SIZE);
+  let mut bytes = 0_usize;
+  loop {
+    let timeout = if completed.is_empty() { 200 } else { 4 };
+    match receive.recv_timeout(Duration::from_millis(timeout)) {
+      Ok(ready) => {
+        if let Ok(Some(ref update)) = ready.result {
+          bytes = update
+            .messages
+            .iter()
+            .fold(bytes, |bytes_so_far, message| bytes_so_far.saturating_add(message.text.len()));
+        }
+        completed.push(ready);
+        if completed.len() >= BATCH_SIZE || bytes >= MAX_BATCH_BYTES || elapsed() >= Duration::from_millis(50) {
+          break;
         }
       }
-      Ok(None) => {}
-      Err(error) => log::warn!("Could not extract session: {error}"),
+      Err(RecvTimeoutError::Timeout) => break,
+      Err(RecvTimeoutError::Disconnected) => {
+        *ended = true;
+        break;
+      }
     }
   }
-  transaction.commit().map_err(|error| format!("commit index batch: {error}"))
+
+  completed
 }
 
-/// Notify the desktop between batches, including completion after a failure.
-pub(in crate::backend) fn refresh_desktop(app: &tauri::AppHandle, force: bool, manual: bool) -> Result<IndexStats, String> {
-  use tauri::Emitter as _;
-  let paths = paths::resolve();
-  let _guard = INDEX_LOCK.lock();
-  if manual {
-    catalog::invalidate(&paths);
-  }
-  let progress = |done: usize, total: usize| {
-    if let Err(error) = app.emit("index-progress", (done, total)) {
-      log::warn!("Could not send indexing progress: {error}");
+/// Do not open a write transaction for a batch of unchanged files.
+#[allow(
+  clippy::single_call_fn,
+  reason = "One transaction publishes the counters and writes for a complete batch."
+)]
+fn commit_batch(
+  conn: &Connection,
+  completed: Vec<Ready<'_>>,
+  run: &mut Run<'_>,
+  readers: &mut HashSet<thread::ThreadId>,
+) -> Result<(), String> {
+  let started = Instant::now();
+  let mut tx = None;
+  for ready in completed {
+    let id = &ready.session.session_id;
+    let _new = readers.insert(ready.reader);
+    run.state.readers = readers.len();
+    run.state.read_ms = run.state.read_ms.saturating_add(millis(ready.elapsed));
+    run.state.done = run.state.done.saturating_add(1);
+    match ready.result {
+      Ok(Some(update)) => {
+        if tx.is_none() {
+          tx = Some(conn.unchecked_transaction().map_err(|error| error.to_string())?);
+        }
+        if let Some(writer) = tx.as_mut()
+          && let Err(error) = write_update(writer, ready.session, &update)
+        {
+          run.fail(id, &error);
+          continue;
+        }
+        let offset = if update.replace {
+          0
+        } else {
+          ready.previous.unwrap_or_default()
+        };
+        run.state.bytes = run
+          .state
+          .bytes
+          .saturating_add(update.state.byte_offset.saturating_sub(offset).unsigned_abs());
+        run.state.messages = run.state.messages.saturating_add(update.messages.len());
+        if ready.previous.is_some() {
+          run.state.updated = run.state.updated.saturating_add(1);
+        } else {
+          run.state.added = run.state.added.saturating_add(1);
+        }
+      }
+      Ok(None) => run.state.unchanged = run.state.unchanged.saturating_add(1),
+      Err(error) => run.fail(id, &error),
     }
-  };
-  let result = refresh_with(&paths, force, progress);
-  progress(0, 0);
-  result
+  }
+  if let Some(writer) = tx {
+    writer
+      .commit()
+      .map_err(|reason| format!("Cannot commit index updates. {reason}"))?;
+    run.state.write_ms = run.state.write_ms.saturating_add(millis(started.elapsed()));
+    run.publish("Writing messages", false);
+  } else {
+    run.publish("Checking files", false);
+  }
+  Ok(())
 }
 
-/// Exercise the complete writer on a test database without a desktop event loop.
+/// Exercise the production writer on a supplied database.
+#[cfg(test)]
+fn index_batch(conn: &Connection, paths: &Paths, batch: &[Descriptor], _force: bool) -> Result<(), String> {
+  db::backfill_rows(conn, |_| {})?;
+  pipeline(conn, paths, batch, &mut Run::new(None))
+}
+
+/// Exercise search indexing without starting Tauri.
 #[cfg(test)]
 pub(in crate::backend) fn refresh(paths: &Paths, force: bool) -> Result<IndexStats, String> {
   let _guard = INDEX_LOCK.lock();
-  refresh_with(paths, force, |_, _| {})
+  refresh_with(
+    paths,
+    &Work {
+      scan: true,
+      rebuild: force,
+      ..Work::default()
+    },
+    &mut Run::new(None),
+  )
 }
 
-/// Archive only after all discovered IDs have been processed.
+/// Exercise one notification through the normal writer without starting a desktop queue.
+#[cfg(all(test, unix))]
 #[allow(
   clippy::single_call_fn,
-  reason = "The SQLite refresh lifecycle runs independently of desktop event delivery."
+  reason = "The isolated benchmark measures a targeted append separately from full reconciliation."
 )]
-fn refresh_with(paths: &Paths, force: bool, progress: impl Fn(usize, usize)) -> Result<IndexStats, String> {
+pub(in crate::backend) fn targeted(paths: &Paths, id: &str) -> Result<IndexStats, String> {
+  let pass = Work {
+    ids: [id.to_owned()].into(),
+    ..Work::default()
+  };
+  refresh_with(paths, &pass, &mut Run::new(None))
+}
+
+/// Only a complete discovery can prove that a session has disappeared.
+#[allow(
+  clippy::single_call_fn,
+  reason = "The writer handles both one-file updates and full inventory reconciliation."
+)]
+pub(super) fn refresh_with(paths: &Paths, work: &Work, run: &mut Run<'_>) -> Result<IndexStats, String> {
   let conn = db::open()?;
-  let snapshot = catalog::get(paths);
-  let total = snapshot
-    .ide
-    .iter()
-    .fold(snapshot.cli.len(), |n, workspace| n.saturating_add(workspace.sessions.len()));
-  if force {
+  if work.rebuild {
+    run.publish("Rebuilding", true);
     let clear = conn.unchecked_transaction().map_err(|error| error.to_string())?;
     clear
-      .execute_batch("DELETE FROM messages_fts; DELETE FROM message_times; DELETE FROM index_state; DELETE FROM sessions;")
-      .map_err(|error| format!("clear index: {error}"))?;
+      .execute_batch(
+        "DELETE FROM messages_fts; DELETE FROM message_rows; DELETE FROM message_times; DELETE FROM index_state; DELETE FROM sessions;",
+      )
+      .map_err(|error| error.to_string())?;
     clear.commit().map_err(|error| error.to_string())?;
   }
-  let mut seen = HashSet::with_capacity(total);
-  let mut descriptors = enumerate(paths, &snapshot);
-  let mut batch = Vec::with_capacity(BATCH_SIZE);
-  loop {
-    let done = seen.len();
-    batch.clear();
-    batch.extend(
-      descriptors
-        .by_ref()
-        .filter(|entry| seen.insert(entry.session_id.clone()))
-        .take(BATCH_SIZE),
-    );
-    if batch.is_empty() {
-      break;
-    }
-    progress(done, total);
-    index_batch(&conn, paths, &batch, force)?;
+  db::backfill_rows(&conn, |offset| {
+    progress::wait();
+    run.state.migrated = offset;
+    run.publish("Upgrading message lookup", false);
+  })?;
+  let snapshot = catalog::get(paths);
+  let (batch, seen) = schedule(paths, &snapshot, work);
+  run.state.total = batch.len();
+  run.publish("Preparing readers", true);
+  run.state.discovery_ms = run.state.elapsed_ms;
+  pipeline(&conn, paths, &batch, run)?;
+  if work.scan {
+    mark_archived(&conn, &seen)?;
   }
-  mark_archived(&conn, &seen)?;
+  run.state.database_bytes = conn
+    .query_row("SELECT page_count*page_size FROM pragma_page_count,pragma_page_size", [], |row| {
+      row.get::<_, i64>(0)
+    })
+    .map_err(|error| error.to_string())?
+    .unsigned_abs();
   query::index_stats(&conn)
+}
+
+/// Select one file per session and put the active workspaces first.
+#[allow(
+  clippy::single_call_fn,
+  reason = "Determine the archive inventory and read order before the writer starts processing files."
+)]
+fn schedule(paths: &Paths, snapshot: &catalog::Catalog, work: &Work) -> (Vec<Descriptor>, HashSet<String>) {
+  let mut seen = HashSet::new();
+  let mut batch: Vec<_> = if work.scan {
+    enumerate(paths, snapshot)
+      .filter(|descriptor| seen.insert(descriptor.session_id.clone()))
+      .collect()
+  } else {
+    let mut requests: Vec<_> = work
+      .ids
+      .iter()
+      .filter_map(|id| cli_descriptor(paths, snapshot.find(id)?))
+      .collect();
+    if requests.len() != work.ids.len() {
+      requests.extend(
+        ide_descriptors(paths, snapshot)
+          .filter(|descriptor| work.ids.contains(&descriptor.session_id) && snapshot.find(&descriptor.session_id).is_none())
+          .filter(|descriptor| seen.insert(descriptor.session_id.clone())),
+      );
+    }
+    requests
+  };
+  batch.sort_by(|left, right| {
+    (!work.priority.contains(&left.workspace_path), Reverse(left.date), &left.session_id).cmp(&(
+      !work.priority.contains(&right.workspace_path),
+      Reverse(right.date),
+      &right.session_id,
+    ))
+  });
+  (batch, seen)
 }
 
 #[cfg(test)]
@@ -639,6 +867,92 @@ mod tests {
   use crate::backend::test_support::temporary_path;
   use crate::backend::test_support::write_ide;
   use crate::backend::test_support::write_unified;
+
+  #[test]
+  fn targeted_reads_prioritize_selected_workspaces_and_resolve_duplicate_ids_once() -> TestResult {
+    let roots = session_paths();
+    for (workspace, id, date) in [
+      ("L3Byb2o", "older", 1),
+      ("L3Byb2ov", "omitted", 4),
+      ("L290aGVy", "recent", 3),
+      ("duplicate", "shared", 8),
+      ("another", "recent", 3),
+    ] {
+      write_ide(&roots, workspace, date, &json!({"sessionId":id}))?;
+    }
+    write_unified(
+      &roots.cli_v3_sessions_dir.join("ws/sess_shared"),
+      &json!({"id":"shared","workspacePaths":["/proj"],"createdAt":"1970-01-01T00:00:01Z"}),
+      &[],
+    )?;
+    let snapshot = catalog::get(&roots);
+    let mut work = Work {
+      ids: ["shared".into(), "older".into(), "recent".into(), "missing".into()].into(),
+      priority: ["/proj".into()].into(),
+      ..Work::default()
+    };
+    let (batch, _) = schedule(&roots, &snapshot, &work);
+    equal(
+      batch
+        .iter()
+        .map(|job| (job.session_id.as_str(), job.source))
+        .collect::<Vec<_>>(),
+      [("shared", Source::Unified), ("older", Source::Ide), ("recent", Source::Ide)],
+    )?;
+    work.scan = true;
+    work.priority.clear();
+    let (all, seen) = schedule(&roots, &snapshot, &work);
+    equal(seen.len(), 4)?;
+    equal(all.iter().map(|job| job.session_id.as_str()).collect::<Vec<_>>(), [
+      "shared", "omitted", "recent", "older",
+    ])
+  }
+
+  #[test]
+  fn writer_keeps_the_next_session_queued_at_each_batch_limit() -> TestResult {
+    use std::sync::mpsc::channel;
+
+    let roots = session_paths();
+    write_ide(&roots, "workspace", 1, &json!({"sessionId":"batch"}))?;
+    let snapshot = catalog::get(&roots);
+    let session = enumerate(&roots, &snapshot).next().ok_or("Missing batch descriptor")?;
+    let check = |sizes: &[usize], elapsed, expected| -> TestResult {
+      let (send, receive) = channel();
+      for &size in sizes {
+        let update = Update {
+          replace:  false,
+          first:    0,
+          messages: vec![MsgRow {
+            at:   None,
+            role: "user".into(),
+            text: "a".repeat(size),
+          }],
+          state:    State::default(),
+          model:    String::new(),
+          cost:     0.0,
+        };
+        send
+          .send(Ready {
+            session:  &session,
+            previous: None,
+            result:   Ok(Some(update)),
+            elapsed:  Duration::ZERO,
+            reader:   thread::current().id(),
+          })
+          .map_err(|_closed| "Writer channel closed")?;
+      }
+      drop(send);
+      let mut ended = false;
+      let first = receive_batch(&receive, &mut ended, || Duration::from_millis(elapsed));
+      equal((first.len(), ended), (expected, false))?;
+      let tail = receive_batch(&receive, &mut ended, || Duration::ZERO);
+      equal((tail.len(), ended), (1, true))
+    };
+    check(&[1; 129], 0, 128)?;
+    check(&[4_194_303, 1, 2], 49, 2)?;
+    check(&[4_194_305, 2], 0, 1)?;
+    check(&[1, 2], 50, 1)
+  }
 
   /// Exercise a single descriptor through the same batch transaction as a refresh.
   fn index_one(conn: &Connection, paths: &Paths, session: &Descriptor, force: bool) -> Result<(), String> {
@@ -997,6 +1311,35 @@ mod tests {
     let stats = query::index_stats(&conn)?;
     equal(stats.archived_count, 1)?;
     equal(stats.on_disk_count, 0)
+  }
+
+  #[test]
+  fn replacement_reads_only_the_mapped_rows_in_an_upgraded_index() -> TestResult {
+    use std::env;
+
+    use rusqlite::StatementStatus;
+    let size = env::var("KIRO_BENCH_MESSAGES")
+      .map_or(Ok(20000), |raw| raw.parse::<i64>())?
+      .max(20000);
+    let conn = db::open_in_memory()?;
+    equal(
+      i64::try_from(conn.execute(
+        "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<?1)
+      INSERT INTO messages_fts SELECT 's'||(i/10),'user',i,'example' FROM n",
+        [size],
+      )?)?,
+      size,
+    )?;
+    db::backfill_rows(&conn, |_| {})?;
+    let mut delete = conn.prepare(REMOVE_TEXT)?;
+    equal(delete.execute(["s14"])?, 10)?;
+    equal(delete.get_status(StatementStatus::VmStep) < 1000, true)?;
+    equal(
+      conn.query_row("SELECT COUNT(*) FROM messages_fts WHERE messages_fts MATCH 'example'", [], |row| {
+        row.get::<_, i64>(0)
+      })?,
+      size.saturating_sub(10),
+    )
   }
 
   #[test]

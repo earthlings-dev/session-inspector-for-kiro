@@ -26,6 +26,9 @@ pub(in crate::backend) fn open() -> Result<Connection, String> {
   fs::create_dir_all(&base).map_err(|error| format!("cannot create {}: {error}", base.display()))?;
   let path = base.join("index.sqlite");
   let conn = Connection::open(&path).map_err(|error| format!("cannot open index db: {error}"))?;
+  conn
+    .busy_timeout(Duration::from_secs(10))
+    .map_err(|error| format!("busy_timeout: {error}"))?;
   // WAL: concurrent reads during indexing. busy_timeout: wait out a
   // concurrent writer rather than failing with SQLITE_BUSY.
   conn
@@ -34,9 +37,6 @@ pub(in crate::backend) fn open() -> Result<Connection, String> {
   conn
     .pragma_update(None, "synchronous", "NORMAL")
     .map_err(|error| format!("pragma synchronous: {error}"))?;
-  conn
-    .busy_timeout(Duration::from_secs(10))
-    .map_err(|error| format!("busy_timeout: {error}"))?;
   migrate(&conn)?;
   Ok(conn)
 }
@@ -85,6 +85,25 @@ fn migrate(conn: &Connection) -> Result<(), String> {
           PRIMARY KEY(session_id,msg_index)
         ) WITHOUT ROWID;
 
+        CREATE TABLE IF NOT EXISTS message_rows (
+          session_id TEXT NOT NULL,
+          msg_index INTEGER NOT NULL,
+          fts_id INTEGER NOT NULL,
+          PRIMARY KEY(session_id,msg_index)
+        ) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS session_metrics (
+          session_id TEXT NOT NULL,
+          workspace_id TEXT NOT NULL,
+          stamp TEXT NOT NULL,
+          data BLOB NOT NULL,
+          PRIMARY KEY(session_id,workspace_id)
+        ) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS index_capabilities (
+          feature TEXT PRIMARY KEY,
+          cursor INTEGER NOT NULL,
+          complete INTEGER NOT NULL
+        ) WITHOUT ROWID;
+
         -- Incremental bookkeeping per session's primary file. For JSONL-backed
         -- CLI sources, `byte_offset` tracks how many bytes of complete lines
         -- we've consumed so appended content can be read without re-parsing
@@ -112,4 +131,90 @@ fn migrate(conn: &Connection) -> Result<(), String> {
         ",
     )
     .map_err(|error| format!("migrate index db: {error}"))
+}
+
+/// Resume a schema upgrade at the last committed row. No session file is needed for archived text.
+#[allow(
+  clippy::single_call_fn,
+  reason = "Only the index writer can migrate rows. Opening a reader must never start the migration."
+)]
+pub(super) fn backfill_rows(conn: &Connection, mut progress: impl FnMut(u64)) -> Result<(), String> {
+  loop {
+    let (cursor, done) = conn
+      .query_row(
+        "SELECT COALESCE(MAX(cursor),0), COALESCE(MAX(complete),0) FROM index_capabilities WHERE feature='rows_v1'",
+        [],
+        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, bool>(1)?)),
+      )
+      .map_err(|error| error.to_string())?;
+    if done {
+      return Ok(());
+    }
+    progress(cursor.unsigned_abs());
+    let tx = conn.unchecked_transaction().map_err(|error| error.to_string())?;
+    let last: Option<i64> = tx
+      .query_row(
+        "SELECT MAX(rowid) FROM (SELECT rowid FROM messages_fts WHERE rowid>?1 ORDER BY rowid LIMIT 8192)",
+        [cursor],
+        |row| row.get(0),
+      )
+      .map_err(|error| error.to_string())?;
+    if let Some(end) = last {
+      let _saved = tx
+        .execute(
+          "INSERT OR REPLACE INTO message_rows SELECT session_id,msg_index,rowid FROM messages_fts WHERE rowid>?1 AND rowid<=?2",
+          [cursor, end],
+        )
+        .map_err(|error| format!("Cannot upgrade the message lookup. {error}"))?;
+    }
+    let _saved = tx
+      .execute(
+        "INSERT OR REPLACE INTO index_capabilities VALUES ('rows_v1',?1,?2)",
+        rusqlite::params![last.unwrap_or(cursor), last.is_none()],
+      )
+      .map_err(|error| error.to_string())?;
+    tx.commit().map_err(|error| error.to_string())?;
+    if last.is_none() {
+      return Ok(());
+    }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use crate::backend::test_support::TestResult;
+  use crate::backend::test_support::equal;
+  #[test]
+  fn migration_resumes_after_an_interrupted_batch_and_keeps_archived_rows() -> TestResult {
+    let conn = open_in_memory()?;
+    conn.execute_batch(
+      "INSERT INTO sessions(session_id,source,on_disk) VALUES ('old','ide',0);
+      WITH RECURSIVE n(i) AS (VALUES (1) UNION ALL SELECT i+1 FROM n WHERE i<9000)
+      INSERT INTO messages_fts SELECT 'old','user',i,'retained' FROM n;
+      INSERT INTO message_rows SELECT session_id,msg_index,rowid FROM messages_fts WHERE rowid<=100;
+      INSERT INTO index_capabilities VALUES('rows_v1',100,0);",
+    )?;
+    let mut offsets = Vec::new();
+    backfill_rows(&conn, |offset| offsets.push(offset))?;
+    equal(offsets, vec![100, 8292, 9000])?;
+    let reads = conn.total_changes();
+    backfill_rows(&conn, |_| {})?;
+    equal(conn.total_changes(), reads)?;
+    equal(
+      conn.query_row("SELECT count(*) FROM messages_fts WHERE messages_fts MATCH 'retained'", [], |row| {
+        row.get::<_, i64>(0)
+      })?,
+      9000,
+    )?;
+    equal(
+      conn.query_row(
+        "SELECT count(*) FROM messages_fts f JOIN message_rows r ON f.rowid=r.fts_id JOIN sessions s ON s.session_id=r.session_id WHERE \
+         on_disk=0 AND f.msg_index=r.msg_index",
+        [],
+        |row| row.get::<_, i64>(0),
+      )?,
+      9000,
+    )
+  }
 }

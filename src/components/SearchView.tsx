@@ -27,6 +27,8 @@ export function SearchView() {
   const [loading, setLoading] = createSignal(false);
   const [error, setError] = createSignal("");
   const results = useLatestRequest();
+  let cached: ReturnType<typeof x.scope> | undefined, key: Promise<number> | undefined;
+  const [lastTerm, setLastTerm] = createSignal("");
   const term = () => x.query().trim();
   const save = () => {
     const value = { term: term(), role: x.role(), filters: x.filters() };
@@ -38,37 +40,55 @@ export function SearchView() {
     });
   };
   createEffect(
-    () => ({ query: term(), scope: x.scope(), role: x.role(), page: x.page(), revision: x.indexRevision() }),
+    () => ({ query: term(), scope: x.report(), role: x.role(), page: x.page(), revision: x.indexRevision() }),
     (options, old) => {
       results.invalidate();
       setError("");
       const { query, role, scope, page } = options;
       const offset = page * size;
-      if (!old || old.query !== query || old.role !== role || old.page !== page || scope !== old.scope)
+      if (
+        !old ||
+        query.length < 2 ||
+        scope.range !== old.scope.range ||
+        scope.rows.length !== old.scope.rows.length ||
+        scope.rows.some((row, i) => row.key !== old.scope.rows[i]?.key)
+      )
         setMatches(null);
       setLoading(query.length >= 2);
       if (query.length < 2) return undefined;
       const timer = setTimeout(() => {
-        const ids = scope.rows.map((row) => row.id);
-        const selection = {
-          ...scope.range,
-          label: "Tool search",
-          sessions: Object.fromEntries(
-            scope.rows.filter((r) => !r.archived).map((r) => [r.id, r.workspaceId]),
-          ),
-        };
+        if (role !== "tool" && (!key || cached !== scope)) {
+          cached = scope;
+          key = invoke<number>("register_search_scope", {
+            ids: scope.rows.map((r) => r.id),
+            bounds: [scope.range.from, scope.range.to],
+          });
+        }
+        const selection =
+          role !== "tool"
+            ? null
+            : {
+                ...scope.range,
+                label: "Tool search",
+                sessions: Object.fromEntries(
+                  scope.rows.filter((r) => !r.archived).map((r) => [r.id, r.workspaceId]),
+                ),
+              };
         void results.run(
           () =>
             role === "tool"
               ? invoke<SearchResults>("search_tools", { query, selection, limit: size, offset })
-              : searchSessions(query, {
-                  role,
-                  scope: [ids, [scope.range.from, scope.range.to]],
-                  limit: size,
-                  offset,
-                }),
+              : key!.then((handle) =>
+                  searchSessions(query, {
+                    role,
+                    scope: handle,
+                    limit: size,
+                    offset,
+                  }),
+                ),
           (found) => {
             if (page > 0 && offset >= found.total) x.setPage(0);
+            setLastTerm(query);
             setMatches(found);
             if (!old) x.restorePosition("search");
           },
@@ -76,7 +96,10 @@ export function SearchView() {
           () => setLoading(false),
         );
       }, 220);
-      return () => clearTimeout(timer);
+      return () => {
+        clearTimeout(timer);
+        void invoke("cancel_search").catch(() => undefined);
+      };
     },
   );
   return (
@@ -87,7 +110,7 @@ export function SearchView() {
           Search sessions
         </h2>
         <span class="muted">
-          {count(x.scope().rows.length)} in scope · {count(x.stats()?.archivedCount)} archived in index
+          {count(x.report().rows.length)} in scope · {count(x.stats()?.archivedCount)} archived in index
         </span>
       </div>
       <div class="line">
@@ -205,9 +228,15 @@ export function SearchView() {
                         <button
                           class={s.snippet + " link"}
                           disabled={!hit.onDisk}
-                          onClick={() => x.open(hit.workspaceId, hit.sessionId, term(), snippet.position)}
+                          onClick={() => x.open(hit.workspaceId, hit.sessionId, lastTerm(), snippet.position)}
                         >
-                          <span class={s.role}>{snippet.role}</span>
+                          <span class={s.role}>
+                            {snippet.role === "assistant"
+                              ? "Reply"
+                              : snippet.role === "tool"
+                                ? "Tool call"
+                                : "Prompt"}
+                          </span>
                           <Snippet text={snippet.text} />
                         </button>
                       )}

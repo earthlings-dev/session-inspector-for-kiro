@@ -1,5 +1,5 @@
 /** Edit path memberships separately from navigation. Only the inspector preferences change when a group splits. */
-import { For, Show, createMemo, createSignal } from "solid-js";
+import { For, Show, createMemo } from "solid-js";
 import { Folder, Pin, Split, Merge } from "@lucide/solid";
 import { useInspector } from "../lib/inspector";
 import { eligible, labelPath, count, type Group } from "../lib/scope";
@@ -8,10 +8,11 @@ import * as ui from "../styles/base.css.ts";
 
 export function ProjectsView() {
   const x = useInspector();
-  const [chosen, setChosen] = createSignal<string[]>(x.filters().paths);
-  const [term, setTerm] = createSignal("");
-  const [all, setAll] = createSignal(false);
-  const [undo, setUndo] = createSignal<{ groups: Group[]; pins: string[]; paths: string[] } | null>(null);
+  const chosen = () => x.management().chosen,
+    term = () => x.management().term;
+  const setChosen = (chosen: string[]) => x.setManagement((v) => ({ ...v, chosen }));
+  const setTerm = (term: string) => x.setManagement((v) => ({ ...v, term }));
+  const clear = () => x.setManagement((v) => ({ ...v, term: "", chosen: [] }));
   const items = createMemo(() => {
     const known = new Set(x.groups().flatMap((g) => g.paths));
     const groups = [
@@ -24,8 +25,8 @@ export function ProjectsView() {
     const visible = new Map(x.scope().selected.flatMap((p) => p.paths.map((path) => [path, p] as const)));
     return groups
       .flatMap((group) => {
-        const project = visible.get(group.paths[0]!);
-        if (!all() && !project) return [];
+        const project = group.paths.map((p) => visible.get(p)).find(Boolean);
+        if (x.management().scoped && !project) return [];
         if (
           ![group.name, ...group.paths].some((name) =>
             name.toLowerCase().includes(term().trim().toLowerCase()),
@@ -35,6 +36,9 @@ export function ProjectsView() {
         return [
           {
             group,
+            members: x.management().scoped
+              ? group.paths.filter((path) => visible.has(path) && eligible(path, x.filters().rules))
+              : group.paths,
             project,
             pinned: group.paths.some((p) => x.prefs().pins.includes(p)),
             saved: x.groups().includes(group),
@@ -43,41 +47,42 @@ export function ProjectsView() {
       })
       .sort((a, b) => Number(b.pinned) - Number(a.pinned) || a.group.name.localeCompare(b.group.name));
   });
-  function remember() {
-    setUndo({ groups: x.groups(), pins: x.prefs().pins, paths: x.filters().paths });
+  const visiblePaths = createMemo(() => items().flatMap((e) => e.members));
+  const hidden = createMemo(() => {
+    const visible = new Set(visiblePaths());
+    return chosen().filter((p) => !visible.has(p)).length;
+  });
+  function pin(paths: string[], value: boolean) {
+    const pins = new Set(x.prefs().pins);
+    for (const p of paths)
+      if (value) pins.add(p);
+      else pins.delete(p);
+    x.organizeChange({ pins: [...pins] });
   }
   function split(group: Group, paths: string[]) {
-    remember();
     const others = x.groups().filter((g) => g !== group),
       remaining = group.paths.filter((p) => !paths.includes(p));
     if (remaining.length) others.push({ ...group, paths: remaining });
-    x.save({ groups: others });
+    x.organizeChange({ groups: others });
     setChosen([]);
   }
   return (
     <div class="page">
       <header class="between">
-        <h2>Projects</h2>
+        <h2>Manage Projects</h2>
         <div class="line">
-          <Show when={undo()}>
-            {(value) => (
-              <button
-                class="link"
-                onClick={() => {
-                  const { groups, pins, paths } = value();
-                  x.save({ groups, pins, filters: { ...x.filters(), paths } });
-                  setUndo(null);
-                }}
-              >
-                Undo
-              </button>
-            )}
+          <Show when={x.undoGroup()}>
+            <button class="link" onClick={x.undoOrganization}>
+              Undo
+            </button>
           </Show>
+          <button class="control" onClick={() => x.organize(null)}>
+            New group
+          </button>
           <button
             class="primary"
             disabled={chosen().length < 2}
             onClick={() => {
-              remember();
               x.organize(null, chosen());
             }}
           >
@@ -91,33 +96,76 @@ export function ProjectsView() {
       </p>
       <div class="line">
         <input
+          aria-label="Search project names or paths"
           class={ui.input}
           type="search"
           placeholder="Search names and original paths"
           value={term()}
           onInput={(e) => setTerm(e.currentTarget.value)}
         />
+        <button class="icon" aria-label="Clear project search" onClick={() => setTerm("")}>
+          ×
+        </button>
         <label class="control">
-          <input type="checkbox" checked={all()} onChange={(e) => setAll(e.currentTarget.checked)} /> Show
-          filtered-out projects
+          <input
+            type="checkbox"
+            checked={x.management().scoped}
+            onChange={(e) => x.setManagement({ ...x.management(), scoped: e.currentTarget.checked })}
+          />{" "}
+          Current scope only
         </label>
-        <button class="control" onClick={() => setChosen([])}>
-          Clear
+        <button class="control" onClick={clear}>
+          Clear all
         </button>
       </div>
-      <For
-        each={items()}
-        fallback={<p>No projects match. Show filtered-out projects to manage hidden groups.</p>}
-      >
+      <div class="pills">
+        <button class="control" onClick={() => setChosen([...new Set([...chosen(), ...visiblePaths()])])}>
+          Select visible
+        </button>
+        <span role="status">
+          {chosen().length} selected · {hidden()} hidden by search or scope
+        </span>
+        <Show when={chosen().length}>
+          <button class="control" onClick={() => pin(chosen(), true)}>
+            Pin selected
+          </button>
+          <button class="control" onClick={() => pin(chosen(), false)}>
+            Unpin selected
+          </button>
+          <button
+            class="control"
+            onClick={() => {
+              x.filter({
+                rules: [
+                  ...x.filters().rules,
+                  ...chosen().map((value) => ({
+                    value,
+                    enabled: true,
+                    action: "exclude" as const,
+                    operator: "exact" as const,
+                  })),
+                ],
+              });
+              clear();
+            }}
+          >
+            Exclude from reports
+          </button>
+        </Show>
+      </div>
+      <For each={items()} fallback={<p>No projects match. Clear search or turn off Current scope only.</p>}>
         {(entry) => {
           const g = entry.group;
           return (
-            <section class="card">
+            <section class="card" data-member={g.paths[0]}>
               <div class="between">
-                <button class="link line" onClick={() => x.showProject(g.paths)}>
+                <div class="line">
                   <Folder size={17} />
                   <strong>{g.name}</strong>
-                </button>
+                  <button class="link" onClick={() => x.showProject(g.paths)}>
+                    View
+                  </button>
+                </div>
                 <div class="line">
                   <span class="muted">
                     {entry.project
@@ -129,27 +177,11 @@ export function ProjectsView() {
                         " cr"
                       : "Outside current filters"}
                   </span>
-                  <button
-                    class="control"
-                    onClick={() => {
-                      remember();
-                      x.save({
-                        pins: entry.pinned
-                          ? x.prefs().pins.filter((p) => !g.paths.includes(p))
-                          : [...x.prefs().pins, ...g.paths],
-                      });
-                    }}
-                  >
+                  <button class="control" onClick={() => pin(g.paths, !entry.pinned)}>
                     <Pin size={13} />
                     {entry.pinned ? "Unpin" : "Pin"}
                   </button>
-                  <button
-                    class="control"
-                    onClick={() => {
-                      remember();
-                      x.organize(g);
-                    }}
-                  >
+                  <button class="control" onClick={() => x.organize(g)}>
                     Rename / edit
                   </button>
                   <Show when={entry.saved}>
@@ -160,7 +192,7 @@ export function ProjectsView() {
                   </Show>
                 </div>
               </div>
-              <For each={g.paths}>
+              <For each={entry.members}>
                 {(path) => (
                   <div class="between">
                     <label class="line muted">

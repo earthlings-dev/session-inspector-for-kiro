@@ -7,6 +7,7 @@ mod exec_cache;
 pub(super) mod ide;
 pub(super) mod insights;
 pub(super) mod live;
+mod metrics;
 pub(super) mod paths;
 pub(super) mod types;
 mod util;
@@ -21,6 +22,13 @@ use serde_json::Value;
 /// Read an optional text field without coercing numbers or objects.
 pub(super) fn text_field<'a>(record: &'a Value, key: &str) -> Option<&'a str> {
   record.get(key)?.as_str()
+}
+
+/// Keep the command fields that identify repeated calls in the activity timeline.
+pub(super) fn retain_command(input: Option<&mut Value>) {
+  if let Some(fields) = input.and_then(Value::as_object_mut) {
+    fields.retain(|key, _| matches!(key.as_str(), "command" | "cmd"));
+  }
 }
 
 /// Missing and malformed collections contain no usable records.

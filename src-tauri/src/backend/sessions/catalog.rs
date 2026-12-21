@@ -177,6 +177,22 @@ impl Catalog {
     self.cli.get(*self.ids.get(id)?)
   }
 
+  /// Resolve the header associated with one changed CLI trace.
+  pub(super) fn owner(&self, file: &Path) -> Option<&CliSessionMeta> {
+    let directory = file.parent()?;
+    let folder = if directory.file_name()? == "sub-executions" {
+      directory.parent()?
+    } else {
+      directory
+    };
+    let header = folder.join("session.json");
+    let entry = self
+      .headers
+      .get(&header)
+      .or_else(|| self.headers.get(&file.with_extension("json")))?;
+    self.cli.get(entry.index)
+  }
+
   /// Apply workspace selection before opening traces.
   #[allow(
     clippy::single_call_fn,

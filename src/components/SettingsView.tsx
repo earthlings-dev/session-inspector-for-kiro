@@ -1,5 +1,6 @@
 import { ArrowUpCircle, Download, LoaderCircle, Settings, SlidersHorizontal, Terminal } from "@lucide/solid";
 import { Show } from "solid-js";
+import { IndexPanel } from "./IndexPanel";
 import { Toggle } from "./Toggle";
 import { useApplication } from "../lib/application";
 import { useInspector } from "../lib/inspector";
@@ -40,7 +41,8 @@ export function SettingsView() {
         <p class={ui.subtitle}>Preferences are stored locally on this machine.</p>
       </header>
       <section class={s.field}>
-        <h3>Data health</h3>
+        <h3>Index &amp; Data Health</h3>
+        <IndexPanel details />
         <p>Last check · {x.last() ? new Date(x.last()).toLocaleTimeString() : "Waiting"}</p>
         <div class="pairs">
           <span>{count(x.data().workspaces.reduce((n, w) => n + w.sessions.length, 0))} discovered</span>
@@ -122,7 +124,9 @@ export function SettingsView() {
         </p>
       </section>
       <section class={s.field}>
-        <h3 class={ui.sectionTitle}>Updates</h3>
+        <h3 id="about" class={ui.sectionTitle}>
+          About &amp; updates
+        </h3>
         <div class={s.setting}>
           <ArrowUpCircle size={15} />
           <div class={s.description}>

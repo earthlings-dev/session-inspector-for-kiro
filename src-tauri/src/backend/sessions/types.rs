@@ -129,7 +129,7 @@ pub(super) struct WorkflowNode {
 }
 
 /// A tool call or reasoning step within an assistant turn.
-#[derive(Debug, Clone, Serialize, Default)]
+#[derive(Debug, Clone, Serialize, Default, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub(in crate::backend) struct Action {
   /// Time when the call started.
@@ -174,7 +174,7 @@ enum Block<'a> {
 }
 
 /// Keep the action index until later tool results have updated the action.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(super) enum BlockOrder {
   /// Text accumulated since the last action.
   Text(Range<usize>),
@@ -183,7 +183,7 @@ pub(super) enum BlockOrder {
 }
 
 /// One turn with flattened content for search and ordered blocks for display.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub(in crate::backend) struct HistoryMsg {
   /// First event time in Unix milliseconds.
   pub(in crate::backend) at:      Option<i64>,
@@ -202,6 +202,18 @@ pub(in crate::backend) struct HistoryMsg {
 }
 
 impl HistoryMsg {
+  /// Retain interleaved text and action positions when a page omits tool results.
+  pub(in crate::backend) fn project(&self, actions: Vec<Action>) -> Self {
+    Self {
+      role: self.role.clone(),
+      at: self.at,
+      content: self.content.clone(),
+      cost: self.cost,
+      actions,
+      block_order: self.block_order.clone(),
+      execution_id: self.execution_id.clone(),
+    }
+  }
   /// Merge adjacent text fragments while preserving tool boundaries.
   pub(super) fn push_text(&mut self, text: &str) {
     if text.is_empty() {

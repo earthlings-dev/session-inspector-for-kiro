@@ -18,11 +18,38 @@ export async function listWorkspaces(refresh = false): Promise<Workspace[]> {
   return invoke<Workspace[]>("list_workspaces", { refresh });
 }
 
-export async function getSessionDetail(workspaceId: string, sessionId: string): Promise<SessionDetail> {
-  return invoke<SessionDetail>("get_session_detail", {
-    workspaceId,
-    sessionId,
-  });
+/** A live revision can reuse an unchanged prefix by reference, including any expanded tools. */
+export async function getSessionDetail(
+  workspaceId: string,
+  sessionId: string,
+  previous?: SessionDetail | null,
+): Promise<SessionDetail> {
+  const { meta, entries, handle, prefix } = await invoke<{
+    meta: SessionDetail;
+    entries: SessionDetail["history"];
+    prefix: number;
+    handle: number;
+  }>("conversation", { workspaceId, sessionId, previous: previous?.handle });
+  return { ...meta, handle, history: [...(previous?.history.slice(0, prefix) ?? []), ...entries] };
+}
+/** Resolve actions in their original order. A deferred output refers to its owning message and action. */
+export async function messagePage(handle: number, positions: number[]) {
+  const rows = await invoke<{ index: number; entry: SessionDetail["history"][number]; outputs: number[] }[]>(
+    "message_page",
+    { handle, positions },
+  );
+  for (const { index, entry, outputs } of rows) {
+    let i = 0;
+    for (const block of entry.blocks ?? [])
+      if (block.type === "action") {
+        if (outputs.includes(i)) {
+          block.hasOutput = true;
+          block.outputKey = { position: index, action: i };
+        }
+        i++;
+      }
+  }
+  return rows;
 }
 
 /**
@@ -130,7 +157,7 @@ export async function searchSessions(
   opts: {
     source?: Source;
     workspacePath?: string;
-    scope?: [string[], [number, number]];
+    scope?: number | [string[], [number, number]];
     role?: string;
     limit?: number;
     offset?: number;
@@ -147,12 +174,41 @@ export async function searchSessions(
   });
 }
 
+/** Index counts reflect committed work. Timings are milliseconds and read time sums concurrent readers. */
+export interface IndexProgress {
+  phase: string;
+  startedAt: number;
+  elapsedMs: number;
+  active: boolean;
+  paused: boolean;
+  readers: number;
+  done: number;
+  total: number;
+  added: number;
+  updated: number;
+  unchanged: number;
+  failed: number;
+  errors: string[];
+  messages: number;
+  pending: number;
+  bytes: number;
+  migrated: number;
+  databaseBytes: number;
+  discoveryMs: number;
+  readMs: number;
+  waitMs: number;
+  writeMs: number;
+  stats: IndexStats | null;
+}
+/** Read the current run and recent outcomes. Only a supplied pause value changes the worker state. */
+export const indexStatus = (paused?: boolean) =>
+  invoke<[IndexProgress, IndexProgress[]]>("index_status", { paused });
 /**
  * Bring the search index up to date (incremental), or fully rebuild it when
- * `full` is true. Returns the resulting index statistics.
+ * `full` is true. Completion arrives through the index-progress event.
  */
-export async function reindexSessions(full = false): Promise<IndexStats> {
-  return invoke<IndexStats>("reindex_sessions", { full });
+export async function reindexSessions(full = false, retry = false, priority: string[] = []): Promise<void> {
+  return invoke<void>("reindex_sessions", { full, retry, priority });
 }
 
 /** Current search index statistics. */

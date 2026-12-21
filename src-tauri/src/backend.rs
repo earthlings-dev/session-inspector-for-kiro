@@ -7,6 +7,7 @@ mod parallel;
 #[cfg(unix)]
 #[cfg(test)]
 mod performance;
+mod reader;
 mod search;
 mod sessions;
 
@@ -20,8 +21,6 @@ use std::io::Write as _;
 
 use tauri::Manager as _;
 use tauri::WindowEvent;
-use tauri::async_runtime::spawn;
-use tauri::async_runtime::spawn_blocking;
 use tauri::image::Image;
 use tauri::menu::Menu;
 use tauri::menu::MenuItem;
@@ -146,20 +145,6 @@ fn install_tray(app: &tauri::App) -> tauri::Result<()> {
     .map(drop)
 }
 
-/// Warm the session cache and search index off the UI thread.
-#[allow(
-  clippy::single_call_fn,
-  reason = "The startup worker handles both indexing errors and worker failures."
-)]
-async fn warm_index(app: tauri::AppHandle) {
-  let result = spawn_blocking(move || search::indexer::refresh_desktop(&app, false, false)).await;
-  match result {
-    Ok(Ok(_)) => {}
-    Ok(Err(error)) => log::warn!("Startup search indexing failed: {error}"),
-    Err(error) => log::warn!("Session indexing task failed: {error}"),
-  }
-}
-
 /// Start the desktop application and its session index.
 #[allow(
   clippy::single_call_fn,
@@ -187,7 +172,7 @@ fn desktop() -> tauri::Result<()> {
         install_tray(app)?;
       }
 
-      drop(spawn(warm_index(app.handle().clone())));
+      sessions::live::monitor(app.handle());
 
       Ok(())
     })
@@ -208,6 +193,10 @@ fn desktop() -> tauri::Result<()> {
       commands::inspect_changes,
       commands::window_action,
       commands::get_session_detail,
+      reader::conversation,
+      reader::message_page,
+      reader::tool_output,
+      reader::find_messages,
       commands::get_subagent_session,
       commands::get_dashboard,
       commands::get_unified_dashboard,
@@ -217,8 +206,11 @@ fn desktop() -> tauri::Result<()> {
       analysis::store::open_analysis,
       analysis::store::delete_analysis,
       commands::search_sessions,
+      commands::register_search_scope,
+      commands::cancel_search,
       commands::search_tools,
       commands::reindex_sessions,
+      search::progress::index_status,
       commands::search_index_stats,
       commands::archived_sessions,
     ]);

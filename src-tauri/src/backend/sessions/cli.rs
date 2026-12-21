@@ -24,6 +24,7 @@ use super::types::HistoryMsg;
 use super::types::SessionDetail;
 use super::types::Source;
 use super::util::is_safe_path_component;
+use crate::backend::search::indexer::replay;
 
 /// Usage is independent of the sidebar header and can be reconstructed from a trace.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
@@ -271,6 +272,42 @@ pub(in crate::backend) fn get_cli_session(paths: &Paths, snapshot: &catalog::Cat
   Ok(metadata.detail(history, &usage))
 }
 
+/// Retain only operation outcomes, execution links, and timing while measuring CLI activity.
+#[allow(
+  clippy::single_call_fn,
+  reason = "The live view uses the CLI readers without constructing display text."
+)]
+pub(super) fn measure_cli(paths: &Paths, snapshot: &catalog::Catalog, id: &str) -> Result<SessionDetail, String> {
+  let mut header = snapshot.find(id).ok_or("Missing session header")?.clone();
+  let unified = header.v3_dir.is_some();
+  let file = header.v3_dir.as_ref().map_or_else(
+    || paths.cli_sessions_dir.join(format!("{id}.jsonl")),
+    |dir| dir.join("messages.jsonl"),
+  );
+  if !file.is_file() {
+    header.facts.unreadable = 1;
+    return Ok(header.detail(Vec::new(), &Usage::default()));
+  }
+  replay::measure(&file, Source::for_cli_version(header.version), |records, invalid| {
+    let mut timeline = super::insights::Events::new(&mut header.facts);
+    let events = records
+      .iter()
+      .inspect(|record| {
+        if let Some(payload) = record.get("payload") {
+          timeline.record(payload, super::insights::timestamp(record));
+        }
+      })
+      .cloned();
+    let history = if unified {
+      trace::parse_v3_records(events).0
+    } else {
+      trace::legacy_history(events, Vec::new())
+    };
+    header.facts.unreadable = invalid;
+    header.detail(history, &Usage::default())
+  })
+}
+
 /// Load a subagent's separate transcript and account only for its own charges.
 #[allow(
   clippy::single_call_fn,
@@ -386,6 +423,46 @@ mod tests {
       equal(workspace.session_count, 1)?;
     }
     Ok(())
+  }
+
+  #[test]
+  fn compact_measurements_match_the_reader_after_a_late_tool_failure() -> TestResult {
+    use std::io::Write as _;
+    let roots = session_paths();
+    let directory = roots.cli_v3_sessions_dir.join("project/sess_live");
+    let header = json!({"id":"sess_live","workspacePaths":["/example"],"autopilot":true});
+    write_unified(&directory, &header, &[
+      json!({"type":"user","content":"prompt"}),
+      json!({"type":"assistant","executionId":"one","content":"reply"}),
+      json!({"type":"tool_call","executionId":"one","toolName":"shell","toolCallId":"first","args":{"command":"build"}}),
+      json!({"type":"tool_result","toolCallId":"first","success":true,"content":"a".repeat(150_000)}),
+      json!({"type":"tool_call","executionId":"one","toolName":"shell","toolCallId":"second","args":{"command":"build"}}),
+      json!({"type":"usage_summary","executionId":"one","totalTokens":140,"promptTurnSummaries":[{"usage":1.25}]}),
+    ])?;
+    let snapshot = catalog::get(&roots);
+    let compare = || -> TestResult {
+      let compact = measure_cli(&roots, &snapshot, "sess_live")?;
+      let complete = get_cli_session(&roots, &snapshot, "sess_live")?;
+      equal(serde_json::to_value(&compact.facts)?, serde_json::to_value(&complete.facts)?)?;
+      equal(compact.facts.total_tokens(), Some(140))?;
+      equal(
+        compact
+          .history
+          .iter()
+          .flat_map(|msg| &msg.actions)
+          .next()
+          .and_then(|action| action.output.as_ref()),
+        Some(&Value::Null),
+      )
+    };
+    compare()?;
+    let mut stream = fs::OpenOptions::new().append(true).open(directory.join("messages.jsonl"))?;
+    writeln!(
+      stream,
+      "{}",
+      json!({"payload":{"type":"tool_result","toolCallId":"second","success":false,"content":{"exit_status":2}}})
+    )?;
+    compare()
   }
 
   #[test]

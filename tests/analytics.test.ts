@@ -212,3 +212,65 @@ test("large selections retain all sessions across project filters", () => {
   expect(selection.stats.sessions).toBe(120);
   expect(selection.stats.tokens).toBe(14400);
 }, 15000);
+
+test("selecting one original path before a merge keeps just that path in reports and saved views", () => {
+  const history = data(["/one/app", "/two/app", "/another"]);
+  const selection = { paths: ["/one/app"] };
+  const before = scope(history, selection);
+  const grouped = scope(history, selection, [{ name: "Combined", paths: ["/one/app", "/two/app"] }]);
+  expect(grouped.projects.find((p) => p.name === "Combined")?.stats.sessions).toBe(2);
+  expect(grouped.selected[0]?.paths).toEqual(selection.paths);
+  expect(grouped.stats).toEqual(before.stats);
+  expect(grouped.rows.map((r) => r.path)).toEqual(selection.paths);
+  expect(scope(history, selection, []).stats).toEqual(before.stats);
+});
+test("a notification with unchanged headers preserves other measurements", () => {
+  const history = data(["/one", "/two"]);
+  const next = updateData(history, {
+    revision: 4,
+    full: false,
+    workspaces: [],
+    changes: [],
+    invalid: 0,
+    sameHeaders: true,
+    children: [["s0", "child"]],
+  });
+  expect(next.workspaces).toBe(history.workspaces);
+  expect(next.measurements).toEqual(history.measurements);
+});
+test("time of week counts a session once and keeps each contributing date", () => {
+  const history = data(["/one"]);
+  const result = scope(history);
+  const row = result.rows[0]!;
+  const samples = [
+    { at: today, turns: 1 },
+    { at: addDays(today, -7), turns: 2 },
+  ];
+  const dates = calendar([{ ...row, samples }], result.range);
+  const cell = dates.weekly[new Date(today).getDay() * 24 + 9]!;
+  expect(cell.sessions.size).toBe(1);
+  expect(amount(cell, "Executions")).toBe(3);
+  expect(cell.dates.size).toBe(2);
+});
+
+test("an unrelated append preserves selected totals without freezing the global session sort", () => {
+  const original = data(["/one", "/two", "/three"]);
+  const f = { ...defaults(), paths: ["/one", "/two"] };
+  const cache: import("../src/lib/scope").MeasurementCache = new WeakMap();
+  const order = { by: "name", asc: true } as const,
+    range = interval(f, today);
+  const before = projectView(original, f, [], [], range, order, order, cache);
+  const next = updateData(original, {
+    revision: 2,
+    full: false,
+    sameHeaders: true,
+    workspaces: [],
+    changes: [structuredClone(original.measurements.get(sessionKey("w2", "s2"))!)],
+    invalid: 0,
+  });
+  const changed = projectView(next, f, [], [], range, order, order, cache, before);
+  expect(changed.stats).toBe(before.stats);
+  expect(changed.rows).toBe(before.rows);
+  const sorted = projectView(next, f, [], [], range, order, { ...order, asc: false }, cache, changed);
+  expect(sorted.rows.map((r) => r.title)).toEqual(["Test 1", "Test 0"]);
+});

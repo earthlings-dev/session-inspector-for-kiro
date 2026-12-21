@@ -1,7 +1,5 @@
 //! Build FTS5 expressions and group ranked messages into session results.
 
-use std::collections::HashMap;
-
 use rusqlite::Connection;
 use rusqlite::ToSql;
 
@@ -12,7 +10,7 @@ use super::SearchResults;
 use super::Snippet;
 
 /// Limit excerpts while counting all matches in the ranked window.
-const SNIPPETS_PER_SESSION: usize = 3;
+const SNIPPETS_PER_SESSION: u32 = 3;
 
 /// Quote each prefix term so punctuation cannot introduce FTS5 operators.
 /// Quoted spans remain phrases, including when macOS substitutes typographic quotes.
@@ -90,63 +88,80 @@ pub(in crate::backend) fn search(
     binds.push(path);
   }
   // Apply all restrictions before ranking so other projects cannot crowd out eligible results.
+  // Rank compact rows first. Only the three best excerpts per session on this page need message
+  // text.
   let sql = format!(
-    "SELECT m.session_id,m.role,bm25(messages_fts) AS score,snippet(messages_fts,3,'<mark>','</mark>','…',12),
-                s.source,s.workspace_id,s.workspace_path,s.title,s.model,s.date,s.on_disk,m.msg_index
-         FROM messages_fts m JOIN sessions s ON s.session_id=m.session_id
-         LEFT JOIN message_times t ON t.session_id=m.session_id AND t.msg_index=m.msg_index
-         WHERE messages_fts MATCH ?{conditions}
-         ORDER BY score,m.session_id,m.msg_index"
+    "WITH matches AS MATERIALIZED (
+       SELECT m.rowid AS rid,m.session_id AS sid,m.msg_index AS pos,m.rank AS score
+       FROM messages_fts m JOIN sessions s ON s.session_id=m.session_id
+       LEFT JOIN message_times t ON t.session_id=m.session_id AND t.msg_index=m.msg_index
+       WHERE messages_fts MATCH ?{conditions}
+     ), grouped AS MATERIALIZED (
+       SELECT sid, MIN(score) AS best, COUNT(*) AS n FROM matches GROUP BY sid
+     ), page AS MATERIALIZED (
+       SELECT * FROM grouped ORDER BY best,sid LIMIT ? OFFSET ?
+     ), ranked AS MATERIALIZED (
+       SELECT m.rid,p.sid,p.best,p.n,row_number() OVER(PARTITION BY p.sid ORDER BY m.score,m.pos) AS place
+       FROM matches m JOIN page p ON m.sid=p.sid
+     ), excerpts AS MATERIALIZED (
+       SELECT r.sid,r.best,r.n,r.place,m.role,m.msg_index,
+         snippet(messages_fts,3,'<mark>','</mark>','…',12) AS excerpt
+       FROM ranked r CROSS JOIN messages_fts m
+       WHERE r.place<=? AND m.rowid=r.rid AND messages_fts MATCH ?
+     )
+     SELECT e.sid,e.role,e.best,e.excerpt,s.source,s.workspace_id,s.workspace_path,s.title,s.model,s.date,s.on_disk,e.msg_index,e.n,total
+     FROM (SELECT COUNT(*) AS total FROM grouped)
+     LEFT JOIN excerpts e ON 1 LEFT JOIN sessions s ON s.session_id=e.sid ORDER BY e.best,e.sid,e.place"
   );
+  binds.push(&limit);
+  binds.push(&offset);
+  binds.push(&SNIPPETS_PER_SESSION);
+  binds.push(&expression);
   let mut statement = conn.prepare(&sql).map_err(|error| error.to_string())?;
-  let rows = statement
-    .query_map(binds.as_slice(), |row| {
-      let snippet = Snippet {
-        position: row.get(11)?,
-        role:     row.get::<_, Option<String>>(1)?.unwrap_or_default(),
-        text:     row.get::<_, Option<String>>(3)?.unwrap_or_default(),
-      };
-      let hit = SearchHit {
-        session_id:     row.get(0)?,
-        score:          row.get(2)?,
-        source:         row.get(4)?,
-        workspace_id:   row.get::<_, Option<String>>(5)?.unwrap_or_default(),
-        workspace_path: row.get::<_, Option<String>>(6)?.unwrap_or_default(),
-        title:          row.get::<_, Option<String>>(7)?.unwrap_or_default(),
-        model:          row.get::<_, Option<String>>(8)?.unwrap_or_default(),
-        date:           row.get::<_, Option<i64>>(9)?.unwrap_or_default(),
-        on_disk:        row.get::<_, i64>(10)? != 0,
-        match_count:    0,
-        snippets:       Vec::new(),
-      };
-      Ok((hit, snippet))
-    })
-    .map_err(|error| error.to_string())?;
-  let mut order = Vec::new();
-  let mut by_session = HashMap::new();
-  for row in rows {
-    let (hit, snippet) = row.map_err(|error| error.to_string())?;
-    let entry = by_session.entry(hit.session_id.clone()).or_insert_with(|| {
-      order.push(hit.session_id.clone());
-      hit
-    });
-    entry.match_count = entry.match_count.saturating_add(1);
-    if entry.snippets.len() < SNIPPETS_PER_SESSION {
-      entry.snippets.push(snippet);
-    }
-  }
-  let total = u32::try_from(order.len()).map_err(|error| error.to_string())?;
-  let hits = order
-    .into_iter()
-    .skip(usize::try_from(offset).map_err(|error| error.to_string())?)
-    .take(usize::try_from(limit).map_err(|error| error.to_string())?)
-    .filter_map(|id| by_session.remove(&id))
-    .collect();
-  Ok(SearchResults {
-    hits,
-    total,
+  let mut rows = statement.query(binds.as_slice()).map_err(|error| error.to_string())?;
+  let mut page = SearchResults {
     query: expression,
-  })
+    ..SearchResults::default()
+  };
+  while let Some(row) = rows.next().map_err(|error| error.to_string())? {
+    read_match(&mut page, row).map_err(|error| error.to_string())?;
+  }
+  Ok(page)
+}
+
+/// An empty page still returns the total for pagination.
+#[allow(
+  clippy::single_call_fn,
+  reason = "The row decoder keeps SQLite column types separate from pagination."
+)]
+fn read_match(page: &mut SearchResults, row: &rusqlite::Row<'_>) -> rusqlite::Result<()> {
+  page.total = row.get(13)?;
+  let Some(id) = row.get::<_, Option<String>>(0)? else {
+    return Ok(());
+  };
+  if page.hits.last().is_none_or(|hit| hit.session_id != id) {
+    page.hits.push(SearchHit {
+      session_id:     id,
+      score:          row.get(2)?,
+      source:         row.get(4)?,
+      workspace_id:   row.get::<_, Option<String>>(5)?.unwrap_or_default(),
+      workspace_path: row.get::<_, Option<String>>(6)?.unwrap_or_default(),
+      title:          row.get::<_, Option<String>>(7)?.unwrap_or_default(),
+      model:          row.get::<_, Option<String>>(8)?.unwrap_or_default(),
+      date:           row.get::<_, Option<i64>>(9)?.unwrap_or_default(),
+      on_disk:        row.get(10)?,
+      match_count:    row.get(12)?,
+      snippets:       Vec::new(),
+    });
+  }
+  if let Some(hit) = page.hits.last_mut() {
+    hit.snippets.push(Snippet {
+      position: row.get(11)?,
+      role:     row.get::<_, Option<String>>(1)?.unwrap_or_default(),
+      text:     row.get::<_, Option<String>>(3)?.unwrap_or_default(),
+    });
+  }
+  Ok(())
 }
 
 /// Count active and archived sessions in one snapshot.
@@ -252,6 +267,7 @@ mod tests {
     )?;
     for (phrase, expected) in [("\"login error\"", 1), ("\"login err\"", 1), ("\"error login\"", 0)] {
       let results = search(&conn, phrase, &SearchFilters::default(), 10, 0)?;
+      equal(results.query, format!("{phrase}*"))?;
       equal((phrase, results.hits.len()), (phrase, expected))?;
     }
     Ok(())

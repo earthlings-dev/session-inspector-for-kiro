@@ -63,15 +63,15 @@ fn policy(record: &Value) -> Option<&'static str> {
 }
 
 /// A locally aggregated operation. Arguments and output stay in the transcript.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(in crate::backend) struct Operation {
   /// Tool name as reported by the agent.
   name:        String,
   /// Completed, failed, or unresolved status.
-  state:       &'static str,
+  state:       String,
   /// Coarse failure class.
-  error:       Option<&'static str>,
+  error:       Option<String>,
   /// Duration recorded by the source.
   duration_ms: Option<i64>,
   /// The same command has already appeared in this session.
@@ -79,7 +79,7 @@ pub(in crate::backend) struct Operation {
 }
 
 /// Optional token counters. Cached and reasoning tokens can be subsets of input and output.
-#[derive(Debug, Default, Clone, Copy, Serialize)]
+#[derive(Debug, Default, Clone, Copy, Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(in crate::backend) struct Tokens {
   /// Inclusive prompt tokens.
@@ -155,13 +155,16 @@ impl Tokens {
 }
 
 /// An observation on the session timeline. Missing times use the session activity date in the UI.
-#[derive(Debug, Default, Clone, Serialize)]
+#[derive(Debug, Default, Clone, Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(in crate::backend) struct Sample {
   /// Event time in milliseconds.
   pub at:                Option<i64>,
   /// Position of the corresponding message.
   pub message:           Option<usize>,
+  /// This message came from the user.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub prompt:            Option<bool>,
   /// Inclusive counters for this execution.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub tokens:            Option<Tokens>,
@@ -177,7 +180,7 @@ pub(in crate::backend) struct Sample {
   pub context_estimated: bool,
   /// Explicit permission change.
   #[serde(skip_serializing_if = "Option::is_none")]
-  pub permission:        Option<&'static str>,
+  pub permission:        Option<String>,
   /// Estimated throughput is not a billed input or output counter.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub stream_estimate:   Option<u64>,
@@ -194,7 +197,7 @@ pub(in crate::backend) struct Sample {
   /// Number of executions.
   pub turns:             u64,
   /// Tool calls made by this message.
-  #[serde(skip_serializing_if = "Vec::is_empty")]
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
   pub tools:             Vec<Operation>,
   /// ID used to associate later measurements with their turn.
   #[serde(skip)]
@@ -213,7 +216,7 @@ impl Sample {
       .pointer("/contextBreakdown/window/usagePercentage")
       .and_then(Value::as_f64)
       .or(self.context);
-    self.permission = policy(record).or(self.permission);
+    self.permission = policy(record).map(str::to_owned).or_else(|| self.permission.take());
     let counters =
       Tokens::read(record.get("tokenUsage").unwrap_or(record)).or_else(|| charges.iter().filter_map(Tokens::read).reduce(Tokens::combine));
     self.tokens = self.tokens.take().into_iter().chain(counters).reduce(Tokens::combine);
@@ -224,7 +227,7 @@ impl Sample {
 }
 
 /// The same measurements feed sidebar sorting, the dashboard, and the session view.
-#[derive(Debug, Default, Clone, Serialize)]
+#[derive(Debug, Default, Clone, Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(in crate::backend) struct Facts {
   /// Earliest recorded session time.
@@ -257,7 +260,7 @@ impl Facts {
 
   /// Keep policy changes distinct from agent and model selections.
   pub(in crate::backend) fn mode(&self) -> String {
-    let mut modes: HashSet<_> = self.samples.iter().filter_map(|sample| sample.permission).collect();
+    let mut modes: HashSet<_> = self.samples.iter().filter_map(|sample| sample.permission.as_deref()).collect();
     if self.permission != "Unknown" && !self.permission.is_empty() {
       modes.extend([self.permission.as_str()]);
     }
@@ -340,6 +343,7 @@ impl Facts {
       let mut sample = Sample {
         at: message.at,
         message: Some(index),
+        prompt: (message.role == "user").then_some(true),
         ..Sample::default()
       };
       for action in &message.actions {
@@ -356,8 +360,8 @@ impl Facts {
           .is_some_and(|cmd| !commands.insert(cmd));
         sample.tools.push(Operation {
           name: action.raw_tool_name.as_ref().unwrap_or(&action.kind).clone(),
-          state,
-          error,
+          state: state.into(),
+          error: error.map(str::to_owned),
           duration_ms: action.duration_ms,
           repeated,
         });
@@ -420,7 +424,7 @@ impl<'a> Events<'a> {
       turn.at = turn.at.or(at);
       if kind == "turn_start" {
         turn.turns = 1;
-        turn.permission = policy(payload).or(turn.permission);
+        turn.permission = policy(payload).map(str::to_owned).or_else(|| turn.permission.take());
         turn.model = turn.model.take().or_else(|| text_field(payload, "modelId").map(str::to_owned));
       } else if kind == "usage_summary" {
         turn.turns = 1;
@@ -434,10 +438,14 @@ impl<'a> Events<'a> {
     }
     match key {
       "permissionMode" | "permission_mode" | "autonomyMode" | "permission_change" => {
-        sample.permission = payload.get("value").and_then(policy).or_else(|| policy(payload));
+        sample.permission = payload
+          .get("value")
+          .and_then(policy)
+          .or_else(|| policy(payload))
+          .map(str::to_owned);
       }
       "tombstone" if text_field(payload, "kind") == Some("summarization") => sample.compactions = 1,
-      "mode_change" => sample.permission = payload.get("toMode").and_then(policy),
+      "mode_change" => sample.permission = payload.get("toMode").and_then(policy).map(str::to_owned),
       "compaction" | "context_compaction" | "contextCompaction" | "summarization_completed" => sample.compactions = 1,
       "context_reset" | "contextReset" => sample.context_resets = 1,
       _ => return,
@@ -680,7 +688,7 @@ mod tests {
     let events = facts
       .samples
       .iter()
-      .map(|sample| (sample.at, sample.compactions, sample.context_resets, sample.permission))
+      .map(|sample| (sample.at, sample.compactions, sample.context_resets, sample.permission.as_deref()))
       .collect::<Vec<_>>();
     equal(events, [
       (Some(20), 1, 0, None),
@@ -714,6 +722,6 @@ mod tests {
       (turn.stream_estimate, turn.tokens.is_none(), turn.credits),
       (Some(55), true, Some(1.5)),
     )?;
-    equal((compact.compactions, permission.permission), (1, Some("Manual")))
+    equal((compact.compactions, permission.permission.as_deref()), (1, Some("Manual")))
   }
 }

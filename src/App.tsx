@@ -7,6 +7,8 @@ import { SearchView } from "./components/SearchView";
 import { SettingsView } from "./components/SettingsView";
 import { Tabs } from "./components/Tabs";
 import { Filters } from "./components/Filters";
+import { Workspaces } from "./components/Workspaces";
+import { ScrollIndicator } from "./components/ScrollIndicator";
 import { ProjectsView } from "./components/ProjectsView";
 import { UpdateBanner } from "./components/UpdateBanner";
 import type { Source } from "./lib/source";
@@ -18,7 +20,8 @@ import * as ui from "./styles/base.css.ts";
 import "./styles/inspector.css.ts";
 
 export type { Source };
-export type View = "dashboard" | "projects" | "session" | "tokens" | "search" | "analyze" | "settings";
+export type View =
+  "dashboard" | "workspaces" | "projects" | "session" | "tokens" | "search" | "analyze" | "settings";
 
 export interface Workspace {
   id: string;
@@ -73,6 +76,8 @@ export interface Action {
   at?: number | null;
   durationMs?: number | null;
   actionType: string;
+  hasOutput?: boolean;
+  outputKey?: { position: number; action: number };
   rawToolName?: string;
   actionState?: string;
   input?: Record<string, unknown>;
@@ -90,6 +95,7 @@ export interface Action {
 export type Block = { type: "text"; text: string } | ({ type: "action" } & Action);
 
 export interface SessionDetail {
+  handle?: number;
   facts?: Facts;
   source: Source;
   sessionId: string;
@@ -109,6 +115,8 @@ export interface SessionDetail {
     at?: number | null;
     role: string;
     content: string;
+    deferred?: boolean;
+    hasText?: boolean;
     executionId?: string;
     actions?: Action[];
     /** Ordered view of this turn's blocks — see `Block`. Empty for turns
@@ -132,7 +140,7 @@ function Body() {
       <Show when={errors()}>
         <div role="alert" class={ui.error}>
           {errors()}{" "}
-          <button class="control" onClick={() => void x.refresh(true)}>
+          <button class="control" onClick={() => (x.indexError() ? void x.reindex() : void x.refresh(true))}>
             Retry
           </button>
         </div>
@@ -143,7 +151,11 @@ function Body() {
         </Show>
         <main class={s.main}>
           <div class={s.content({ transcript: detail() })} ref={x.attach}>
+            <ScrollIndicator />
             <Switch>
+              <Match when={x.view() === "workspaces"}>
+                <Workspaces />
+              </Match>
               <Match when={x.view() === "dashboard" || x.view() === "tokens"}>
                 <Dashboard />
               </Match>

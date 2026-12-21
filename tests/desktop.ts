@@ -1,6 +1,8 @@
 /** Browser-only fixture. All Tauri responses are fictional, including update checks. */
+import { emit } from "@tauri-apps/api/event";
 import { mockIPC } from "@tauri-apps/api/mocks";
 import type { SessionDetail, Workspace } from "../src/App";
+import { matchEntry } from "../src/lib/reader";
 
 const workspace: Workspace = {
   id: "unified:example",
@@ -54,7 +56,7 @@ session.facts = {
   profile: "",
   unreadable: 0,
   samples: [
-    { at: date - 86400000, message: 0 },
+    { at: date - 86400000, message: 0, prompt: true },
     {
       at: date,
       message: 1,
@@ -109,14 +111,16 @@ const revision = {
   ],
 };
 
+let paused = false;
+window.addEventListener("fixture-append", () => void emit("sessions-changed"));
 mockIPC(
   (command, args) => {
     switch (command) {
       case "list_workspaces":
         return revision.workspaces;
       case "inspect_changes": {
-        const request = args as { revision: number; force: boolean };
-        if (request.force) {
+        const request = args as { revision: number; force: boolean; notifications: boolean };
+        if (request.force || request.notifications) {
           const at = Date.now();
           session.history = [
             ...session.history,
@@ -132,17 +136,77 @@ mockIPC(
         return false;
       case "archived_sessions":
         return [];
+      case "conversation": {
+        const prefix = (args as { previous?: number }).previous ?? 0;
+        return structuredClone({
+          meta: { ...session, history: [] },
+          entries: session.history.slice(prefix).map((entry) => ({ ...entry, deferred: true })),
+          prefix,
+          handle: session.history.length,
+        });
+      }
+      case "message_page":
+        return (args as { positions: number[] }).positions.map((index) => ({
+          index,
+          entry: session.history[index],
+          outputs: [],
+        }));
+      case "find_messages": {
+        const { query, types, errors } = args as { query: string; types: string[]; errors: boolean };
+        return session.history.flatMap((entry, i) => (matchEntry(entry, query, types, errors) ? [i] : []));
+      }
+      case "index_status":
+        paused = (args as { paused?: boolean }).paused ?? paused;
+        return [
+          {
+            paused,
+            phase: "Up to date",
+            startedAt: date,
+            active: false,
+            done: 2,
+            total: 2,
+            errors: [],
+            failed: 0,
+            elapsedMs: 500,
+            readers: 2,
+            added: 2,
+            unchanged: 0,
+            updated: 0,
+            bytes: 1442,
+            writeMs: 30,
+            waitMs: 50,
+            readMs: 200,
+            discoveryMs: 20,
+            databaseBytes: 400000,
+            messages: 1001,
+            pending: 0,
+          },
+          [],
+        ];
       case "get_session_detail":
         return structuredClone(session);
       case "get_subagent_session":
+        performance.mark("child-request");
         return {
           ...session,
           sessionId: "child",
+          facts: { ...session.facts, samples: [] },
           history: [{ role: "assistant", content: "Review complete" }],
         };
-      case "search_index_stats":
       case "reindex_sessions":
-        return { sessionCount: 1, archivedCount: 0, lastIndexedAt: null };
+        performance.mark("index-request");
+        return;
+      case "search_index_stats":
+        return {
+          sessionCount: 2,
+          messageCount: session.history.length + 1,
+          archivedCount: 0,
+          lastIndexedAt: date,
+        };
+      case "cancel_search":
+        return;
+      case "register_search_scope":
+        return 1;
       case "search_sessions":
       case "search_tools":
         return {

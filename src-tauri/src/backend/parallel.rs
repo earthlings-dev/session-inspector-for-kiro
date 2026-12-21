@@ -51,12 +51,14 @@ static BUDGET: LazyLock<Budget> = LazyLock::new(|| {
   let limit = env::var("KIRO_BENCH_WORKERS")
     .ok()
     .and_then(|raw| raw.parse().ok())
-    .unwrap_or(4);
+    .unwrap_or(8);
   #[cfg(not(test))]
-  let limit = 4;
+  let limit = 8;
   Budget {
     first: FairMutex::new(()),
-    extra: (1..available.min(limit)).map(|_| FairMutex::new(())).collect(),
+    extra: (1..available.saturating_sub(1).max(1).min(limit))
+      .map(|_| FairMutex::new(()))
+      .collect(),
   }
 });
 
@@ -93,17 +95,41 @@ pub(super) fn map<T: Sync, R: Send>(inputs: &[T], apply: impl Fn(&T) -> R + Sync
       *result = Some(apply(input));
     }
   };
+  workers(slots.len(), work);
+  drop(slots);
+  results.into_iter().flatten().collect()
+}
+
+/// Let interactive work borrow the slots between background reads and during a pause.
+#[allow(
+  clippy::single_call_fn,
+  reason = "The indexer streams completed reads directly to its database writer."
+)]
+pub(super) fn background<T: Sync>(inputs: &[T], before: impl Fn() + Sync, apply: impl Fn(&T) + Sync) {
+  let jobs = Mutex::new(inputs.iter());
+  workers(inputs.len().min(BUDGET.extra.len().saturating_add(1)), || {
+    loop {
+      let Some(input) = jobs.lock().next() else { break };
+      before();
+      let _slot = BUDGET.reserve(1);
+      WORKING.set(true);
+      let _worker = Worker;
+      apply(input);
+    }
+  });
+}
+
+/// Keep the calling thread productive when the host cannot create another worker.
+fn workers(count: usize, work: impl Fn() + Sync) {
   thread::scope(|scope| {
-    for _ in 1..slots.len() {
-      if let Err(error) = thread::Builder::new().spawn_scoped(scope, work) {
+    for _ in 1..count {
+      if let Err(error) = thread::Builder::new().spawn_scoped(scope, &work) {
         log::warn!("Processing remaining files with fewer workers: {error}");
         break;
       }
     }
     work();
   });
-  drop(slots);
-  results.into_iter().flatten().collect()
 }
 
 #[cfg(test)]

@@ -22,6 +22,7 @@ export interface Operation {
 export interface Sample {
   at: number | null;
   message?: number | null;
+  prompt?: boolean;
   tokens?: Tokens;
   credits?: number;
   streamEstimate?: number;
@@ -59,6 +60,9 @@ export interface Revision {
   workspaces: Workspace[];
   changes: Measurement[];
   invalid: number;
+  children?: [string, string][];
+  monitoring?: string | null;
+  sameHeaders?: boolean;
 }
 export interface Archive {
   id: string;
@@ -328,6 +332,7 @@ export function summarize(samples: Sample[]) {
     samples,
     tools,
     messages: messages.size,
+    prompts: samples.filter((s) => s.prompt).length,
     tokens: sum(tokens.map((t) => t.total)),
     input: sum(tokens.map((t) => t.input)),
     output: sum(tokens.map((t) => t.output)),
@@ -418,10 +423,14 @@ export interface HistoryData {
 /** Keep only measurements whose original workspace and session still appear in the complete listing. */
 export function updateData(old: HistoryData, revision: Revision): HistoryData {
   const measurements = new Map(revision.full ? [] : old.measurements);
-  const live = new Set(revision.workspaces.flatMap((ws) => ws.sessions.map((s) => sessionKey(ws.id, s.id))));
-  for (const key of measurements.keys()) if (!live.has(key)) measurements.delete(key);
+  if (!revision.sameHeaders) {
+    const live = new Set(
+      revision.workspaces.flatMap((ws) => ws.sessions.map((s) => sessionKey(ws.id, s.id))),
+    );
+    for (const key of measurements.keys()) if (!live.has(key)) measurements.delete(key);
+  }
   for (const m of revision.changes) measurements.set(sessionKey(m.workspaceId, m.id), m);
-  return { ...old, measurements, workspaces: revision.workspaces };
+  return { ...old, measurements, workspaces: revision.sameHeaders ? old.workspaces : revision.workspaces };
 }
 
 function withinLimits(row: Row, f: Filters) {
@@ -448,6 +457,28 @@ function withinLimits(row: Row, f: Filters) {
     );
   });
 }
+// Reuse unmodified observations across revisions. The prior period has its own cache.
+export type MeasurementCache = WeakMap<
+  Measurement,
+  Range & {
+    date: number;
+    totals: Totals;
+    row: Row;
+    header: Workspace["sessions"][number];
+    filters: Filters;
+    alias: Group | undefined;
+  }
+>;
+interface PriorScope {
+  sessionOrder: Order;
+  projects: Project[];
+  selected: Project[];
+  rows: Row[];
+  stats: ReturnType<typeof aggregate>;
+  range: Range;
+}
+const identical = <T>(left: T[], right: T[]) =>
+  left.length === right.length && left.every((entry, i) => entry === right[i]);
 /** Keep other eligible projects available for selection while limiting the main view to checked projects. Empty selection includes every eligible project. */
 export function projectView(
   data: HistoryData,
@@ -457,7 +488,10 @@ export function projectView(
   range: Range,
   projectOrder: Order,
   sessionOrder: Order,
+  measurements: MeasurementCache = new WeakMap(),
+  previous?: PriorScope,
 ) {
+  const oldProjects = new Map(previous?.projects.map((p) => [p.key, p]));
   const aliases = new Map<string, Group>();
   for (const group of groups) for (const path of group.paths) aliases.set(path, group);
   const projects = new Map<string, Project>();
@@ -486,9 +520,21 @@ export function projectView(
     const facts = m?.facts;
     const created = facts?.created || s.date;
     const all = facts?.samples ?? [];
-    const samples = all.filter((point) => inRange(point.at ?? s.date, range));
+    const prior = m && measurements.get(m);
+    const reuse = prior?.from === range.from && prior.to === range.to && prior.date === s.date;
+    if (
+      reuse &&
+      prior.header === s &&
+      prior.filters === f &&
+      prior.alias === aliases.get(path) &&
+      prior.row.path === path
+    ) {
+      if (withinLimits(prior.row, f)) makeProject(path).rows.push(prior.row);
+      return;
+    }
+    const samples = reuse ? prior.totals.samples : all.filter((point) => inRange(point.at ?? s.date, range));
     if (!samples.length && !inRange(created, range) && !inRange(s.date, range)) return;
-    const totals = summarize(samples);
+    const totals = reuse ? prior.totals : summarize(samples);
     const date = samples.reduce(
       (last, p) => Math.max(last, p.at ?? s.date),
       inRange(s.date, range) ? s.date : inRange(created, range) ? created : 0,
@@ -534,6 +580,16 @@ export function projectView(
     };
     if (f.permission && mode.has(f.permission)) row.permission = f.permission;
     if (f.model && models.has(f.model)) row.model = f.model;
+    if (m)
+      measurements.set(m, {
+        ...range,
+        date: s.date,
+        totals,
+        row,
+        header: s,
+        filters: f,
+        alias: aliases.get(path),
+      });
     if (withinLimits(row, f)) makeProject(path).rows.push(row);
   };
   for (const ws of data.workspaces) {
@@ -583,24 +639,57 @@ export function projectView(
         add(path, item.workspaceId, item, item);
     }
   const eligibleProjects = [...projects.values()].filter((p) => p.rows.length || p.workflows.length);
-  for (const p of eligibleProjects) {
+  for (const [index, p] of eligibleProjects.entries()) {
+    p.rows.sort((a, b) => compare(a, b, sessionOrder));
+    const before = oldProjects.get(p.key);
+    if (
+      before &&
+      before.name === p.name &&
+      !before.workflows.length &&
+      !p.workflows.length &&
+      identical(before.rows, p.rows)
+    ) {
+      eligibleProjects[index] = before;
+      continue;
+    }
     p.stats = aggregate(p.rows);
     for (const { run } of p.workflows)
       if (inRange(run.lastActivityAt, range)) p.stats.date = Math.max(p.stats.date, run.lastActivityAt);
-    p.rows.sort((a, b) => compare(a, b, sessionOrder));
   }
   eligibleProjects.sort(
     (a, b) =>
       Number(b.paths.some((path) => pins.includes(path))) -
         Number(a.paths.some((path) => pins.includes(path))) || compare(a, b, projectOrder),
   );
-  const selected = eligibleProjects.filter((p) => !checked.size || p.paths.some((path) => checked.has(path)));
-  const rows = selected.flatMap((p) => p.rows).sort((a, b) => compare(a, b, sessionOrder));
+  // A group can contain a subset of the paths in a saved view. Keep the full group in the sidebar.
+  const selected = !checked.size
+    ? eligibleProjects
+    : eligibleProjects.flatMap((p) => {
+        const paths = p.paths.filter((path) => checked.has(path));
+        if (!paths.length) return [];
+        if (paths.length === p.paths.length) return [p];
+        const rows = p.rows.filter((row) => checked.has(row.path));
+        const workflows = p.workflows.filter(({ run }) => checked.has(normalize(run.workspacePath)));
+        return rows.length || workflows.length
+          ? [{ ...p, rows, paths, workflows, stats: aggregate(rows) }]
+          : [];
+      });
+  const unchanged =
+    previous &&
+    previous.sessionOrder.by === sessionOrder.by &&
+    previous.sessionOrder.asc === sessionOrder.asc &&
+    previous.range.from === range.from &&
+    previous.range.to === range.to &&
+    identical(selected, previous.selected);
+  const rows = unchanged
+    ? previous.rows
+    : selected.flatMap((p) => p.rows).sort((a, b) => compare(a, b, sessionOrder));
   return {
+    sessionOrder,
     projects: eligibleProjects,
     selected,
     rows,
-    stats: aggregate(rows),
+    stats: unchanged ? previous.stats : aggregate(rows),
     range,
     workflows: selected.flatMap((p) => p.workflows),
   };

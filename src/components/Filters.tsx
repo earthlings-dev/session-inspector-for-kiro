@@ -22,6 +22,8 @@ import {
   type Period,
   type Rule,
 } from "../lib/scope";
+import { labels } from "./Tabs";
+import { eligible, type Filters as Criteria } from "../lib/scope";
 import { ALL_SOURCES, SOURCE_LABELS } from "../lib/source";
 import * as ui from "../styles/base.css.ts";
 
@@ -34,6 +36,7 @@ const titles = {
   save: "Saved views",
   layout: "Dashboard sections",
   search: "Saved searches",
+  palette: "Command palette",
 };
 function Rules() {
   const x = useInspector();
@@ -48,6 +51,9 @@ function Rules() {
     contains: "Contains",
     glob: "Glob pattern",
   };
+  const previewTotal = createMemo(() =>
+    x.data().workspaces.reduce((n, w) => n + (eligible(w.path, draft()) ? w.sessions.length : 0), 0),
+  );
   const add = () => setDraft((rows) => [...rows, blank()]);
   return (
     <>
@@ -108,6 +114,7 @@ function Rules() {
           );
         }}
       </For>
+      <small class="muted">{previewTotal()} sessions after combining path rules</small>
       <datalist id="path-options">
         {x.paths().map((path) => (
           <option value={path} />
@@ -249,7 +256,13 @@ function Projects(props: { merge: boolean }) {
           <button class="control" onClick={() => setMembers(available())}>
             Select visible
           </button>
-          <button class="control" onClick={() => setMembers([])}>
+          <button
+            class="control"
+            onClick={() => {
+              setQuery("");
+              setMembers([]);
+            }}
+          >
             Clear
           </button>
         </div>
@@ -332,6 +345,21 @@ function Views() {
           </div>
         )}
       </For>
+      <h3>Recent filters</h3>
+      <For each={x.recent()}>
+        {(f) => (
+          <button
+            class="control"
+            onClick={() => {
+              x.filter(f);
+              x.setPanel(null);
+            }}
+          >
+            {periods[f.period]} · {f.paths.length || "All"} paths · {f.rules.length} rules ·{" "}
+            {f.model || f.agent || f.permission || f.source || "All formats"}
+          </button>
+        )}
+      </For>
       <h3>Project groups and aliases</h3>
       <For each={x.groups()} fallback={<span class="muted">No custom groups yet.</span>}>
         {(group) => (
@@ -372,6 +400,9 @@ function Overlay() {
           </button>
         </header>
         <Switch>
+          <Match when={x.panel() === "palette"}>
+            <Palette />
+          </Match>
           <Match when={x.panel() === "rules"}>
             <Rules />
           </Match>
@@ -407,6 +438,148 @@ function Overlay() {
     </dialog>
   );
 }
+function Palette() {
+  const x = useInspector(),
+    [text, setText] = createSignal("");
+  const options = createMemo(() => {
+    const q = text().toLowerCase().trim();
+    return [
+      ...Object.entries(labels).map(([label, name]) => ({
+        name,
+        go: () => (label === "session" ? x.showSessions() : x.navigate(label as keyof typeof labels)),
+      })),
+      ...x.prefs().saved.map((item) => ({ name: "View · " + item.name, go: () => x.applyView(item) })),
+      ...x
+        .scope()
+        .projects.map((p) => ({
+          name: p.name + " · " + p.paths.join(", "),
+          go: () => x.showProject(p.paths),
+        })),
+      ...x
+        .scope()
+        .rows.filter((r) => !r.archived)
+        .map((r) => ({ name: r.title + " · " + r.path, go: () => x.open(r.workspaceId, r.id) })),
+    ]
+      .filter((entry) => entry.name.toLowerCase().includes(q))
+      .slice(0, 30);
+  });
+  return (
+    <>
+      <input
+        class={ui.input}
+        autofocus
+        aria-label="Find a command"
+        placeholder="View, project, or session"
+        onInput={(e) => setText(e.currentTarget.value)}
+        onKeyDown={(e) => {
+          if (e.key === "Enter") {
+            x.setPanel(null);
+            options()[0]?.go();
+          }
+        }}
+      />
+      <For each={options()}>
+        {(item) => (
+          <button
+            class="link"
+            onClick={() => {
+              x.setPanel(null);
+              item.go();
+            }}
+          >
+            {item.name}
+          </button>
+        )}
+      </For>
+    </>
+  );
+}
+function ActiveFilters() {
+  const x = useInspector();
+  const chips = createMemo(() => {
+    const f = x.filters(),
+      items: { title: string; patch: Partial<Criteria> }[] = [];
+    if (f.paths.length)
+      items.push({
+        title: f.paths.length + (f.paths.length === 1 ? " path" : " paths"),
+        patch: { paths: [] },
+      });
+    if (f.rules.some((r) => r.enabled))
+      items.push({ title: "Path rules", patch: { rules: f.rules.map((r) => ({ ...r, enabled: false })) } });
+    for (const key of ["model", "agent", "permission", "status", "tool", "source"] as const)
+      if (f[key]) items.push({ title: key + " · " + f[key], patch: { [key]: "" } });
+    for (const key of ["failure", "workflow", "subagent", "missingTokens"] as const)
+      if (f[key])
+        items.push({
+          title: {
+            failure: "Failures",
+            workflow: "Workflow steps",
+            subagent: "Subagents",
+            missingTokens: "Missing tokens",
+          }[key],
+          patch: { [key]: false },
+        });
+    for (const key of limits)
+      if (f.limits[key].some(Boolean))
+        items.push({
+          title: key + " " + f.limits[key].join("–"),
+          patch: { limits: { ...f.limits, [key]: ["", ""] } },
+        });
+    return items;
+  });
+  const saved = () => x.prefs().saved.find((v) => v.name === x.savedName());
+  const changed = () => {
+    const item = saved();
+    return (
+      item &&
+      JSON.stringify([item.filters, item.projects, item.sessions, item.panels, item.metric]) !==
+        JSON.stringify([
+          x.filters(),
+          x.prefs().projects,
+          x.prefs().sessions,
+          x.prefs().panels,
+          x.prefs().metric,
+        ])
+    );
+  };
+  return (
+    <Show when={x.view() !== "projects" && x.view() !== "settings"}>
+      <div class="pills scopeSummary">
+        <For each={chips()}>
+          {(chip) => (
+            <button class="pill" onClick={() => x.filter(chip.patch)}>
+              {chip.title} ×
+            </button>
+          )}
+        </For>
+        <span class="muted">
+          {x.scope().rows.length.toLocaleString()} of{" "}
+          {(
+            x.data().workspaces.reduce((n, w) => n + w.sessions.length, 0) + x.data().archives.length
+          ).toLocaleString()}{" "}
+          sessions · {x.scope().selected.length} {x.scope().selected.length === 1 ? "project" : "projects"}
+        </span>
+        <Show when={saved()}>
+          <span>
+            {x.savedName()}
+            {changed() ? " · Modified" : ""}
+          </span>
+        </Show>
+        <Show when={x.undoFilter()}>
+          <button class="link" onClick={() => x.filter(x.undoFilter()!)}>
+            Undo filter
+          </button>
+        </Show>
+        <Show when={!x.pending() && !x.scope().rows.length}>
+          <span class="warning">
+            No sessions match this period and selection. Try removing a filter or widening the dates.
+          </span>
+        </Show>
+      </div>
+    </Show>
+  );
+}
+/** Global scope controls stay independent of the manager search and message visibility. */
 export function Filters() {
   const x = useInspector(),
     f = x.filters;
@@ -524,6 +697,7 @@ export function Filters() {
           </button>
         </Show>
       </div>
+      <ActiveFilters />
       <Show when={x.panel()}>
         <Overlay />
       </Show>
